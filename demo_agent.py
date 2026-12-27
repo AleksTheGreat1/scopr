@@ -2,8 +2,10 @@ import os
 from scopr.sdk.scopr_sdk import ScoprClient
 
 # Initialize the Scopr client pointing to your local server.
-# The admin key is read from the environment (see .env.example).
-scopr = ScoprClient(admin_key=os.getenv("SCOPR_ADMIN_KEY"))
+# The agent's own secret is read from the environment. It is issued once
+# when the agent is provisioned (see README quickstart) — the SDK never
+# holds the global admin key.
+scopr = ScoprClient(agent_secret=os.getenv("SCOPR_AGENT_SECRET"))
 
 AGENT_ID = "agent_123"
 REQUIRED_SCOPE = "github:repo:write"

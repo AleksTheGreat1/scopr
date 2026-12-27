@@ -4,10 +4,12 @@ import sqlite3
 import pytest
 import jwt
 import datetime
+import json
 from fastapi.testclient import TestClient
 
 os.environ["SCOPR_JWT_SECRET"] = "super_secret_test_key_999_make_it_long_enough_for_hs256"
 os.environ["SCOPR_ADMIN_KEY"] = "super_secure_admin_key_for_testing_purposes"
+os.environ["SCOPR_AUDIT_STDOUT"] = "true"
 
 import scopr.server.main as main
 temp_db_fd, temp_db_path = tempfile.mkstemp(suffix=".db")
@@ -18,6 +20,10 @@ from scopr.sdk.scopr_sdk import ScoprClient
 
 client = TestClient(app)
 ADMIN_HEADERS = {"X-Admin-Key": ADMIN_KEY}
+AGENT_A_SECRET = "agent-a-test-secret"
+AGENT_B_SECRET = "agent-b-test-secret"
+AGENT_A_HEADERS = {"X-Agent-Secret": AGENT_A_SECRET}
+AGENT_B_HEADERS = {"X-Agent-Secret": AGENT_B_SECRET}
 
 @pytest.fixture(autouse=True)
 def setup_isolated_db():
@@ -33,7 +39,8 @@ def setup_isolated_db():
                 agent_id TEXT PRIMARY KEY,
                 owner_id TEXT NOT NULL,
                 status TEXT NOT NULL,
-                token_version INTEGER NOT NULL DEFAULT 1
+                token_version INTEGER NOT NULL DEFAULT 1,
+                client_secret_hash TEXT
             )
         """)
         cursor.execute("""
@@ -47,17 +54,27 @@ def setup_isolated_db():
         cursor.execute("""
             CREATE TABLE audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT,
                 agent_id TEXT NOT NULL,
                 event_type TEXT NOT NULL,
+                outcome TEXT NOT NULL DEFAULT 'success',
+                scope TEXT,
                 description TEXT NOT NULL,
+                details TEXT,
                 timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
-        cursor.execute("INSERT INTO agents (agent_id, owner_id, status, token_version) VALUES ('agent_A', 'owner_1', 'active', 1)")
+        cursor.execute(
+            "INSERT INTO agents (agent_id, owner_id, status, token_version, client_secret_hash) VALUES ('agent_A', 'owner_1', 'active', 1, ?)",
+            (main.hash_agent_secret(AGENT_A_SECRET),),
+        )
         cursor.execute("INSERT INTO agent_scopes (agent_id, scope) VALUES ('agent_A', 'github:repo:write')")
 
-        cursor.execute("INSERT INTO agents (agent_id, owner_id, status, token_version) VALUES ('agent_B', 'owner_1', 'active', 1)")
+        cursor.execute(
+            "INSERT INTO agents (agent_id, owner_id, status, token_version, client_secret_hash) VALUES ('agent_B', 'owner_1', 'active', 1, ?)",
+            (main.hash_agent_secret(AGENT_B_SECRET),),
+        )
         cursor.execute("INSERT INTO agent_scopes (agent_id, scope) VALUES ('agent_B', 'db:read')")
 
         conn.commit()
@@ -65,12 +82,12 @@ def setup_isolated_db():
 # --- HAPPY PATHS ---
 
 def test_token_issuance_success():
-    response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=ADMIN_HEADERS)
+    response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=AGENT_A_HEADERS)
     assert response.status_code == 200
     assert "access_token" in response.json()
 
 def test_resource_access_success():
-    token_response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=ADMIN_HEADERS)
+    token_response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=AGENT_A_HEADERS)
     valid_token = token_response.json()["access_token"]
 
     resource_response = client.post("/resource/github/commit", headers={"Authorization": f"Bearer {valid_token}"})
@@ -79,23 +96,45 @@ def test_resource_access_success():
 
 # --- ADVERSARIAL & AUTHORIZATION BOUNDARY ---
 
-def test_admin_auth_required():
-    response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers={"X-Admin-Key": "wrong_key"})
+def test_admin_key_alone_cannot_mint():
+    # v0.3.0: the global admin key is for provisioning/revocation only.
+    # Minting requires the agent's own secret.
+    response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=ADMIN_HEADERS)
+    assert response.status_code in (401, 403)
+
+
+def test_wrong_agent_secret_rejected():
+    response = client.post(
+        "/oauth/token",
+        params={"agent_id": "agent_A", "requested_scope": "github:repo:write"},
+        headers={"X-Agent-Secret": "not-the-secret"},
+    )
     assert response.status_code == 403
-    assert "Invalid Admin Key" in response.json()["detail"]
+    assert "Invalid agent credentials" in response.json()["detail"]
+
+
+def test_cross_agent_secret_rejected():
+    # Agent B's genuine secret must not mint tokens for agent A.
+    response = client.post(
+        "/oauth/token",
+        params={"agent_id": "agent_A", "requested_scope": "github:repo:write"},
+        headers=AGENT_B_HEADERS,
+    )
+    assert response.status_code == 403
+    assert "Invalid agent credentials" in response.json()["detail"]
 
 def test_scope_escalation_blocked():
-    response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "system:admin:all"}, headers=ADMIN_HEADERS)
+    response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "system:admin:all"}, headers=AGENT_A_HEADERS)
     assert response.status_code == 403
     assert "not authorized" in response.json()["detail"]
 
 def test_cross_agent_scope_blocked():
-    response = client.post("/oauth/token", params={"agent_id": "agent_B", "requested_scope": "github:repo:write"}, headers=ADMIN_HEADERS)
+    response = client.post("/oauth/token", params={"agent_id": "agent_B", "requested_scope": "github:repo:write"}, headers=AGENT_B_HEADERS)
     assert response.status_code == 403
     assert "not authorized" in response.json()["detail"]
 
 def test_invalid_jwt_signature():
-    token_response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=ADMIN_HEADERS)
+    token_response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=AGENT_A_HEADERS)
     tampered_token = token_response.json()["access_token"][:-5] + "XXXXX"
 
     response = client.post("/resource/github/commit", headers={"Authorization": f"Bearer {tampered_token}"})
@@ -122,7 +161,7 @@ def test_expired_token_rejected():
     assert "expired" in response.json()["detail"].lower()
 
 def test_max_lifetime_enforced():
-    response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write", "expires_in_minutes": 999}, headers=ADMIN_HEADERS)
+    response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write", "expires_in_minutes": 999}, headers=AGENT_A_HEADERS)
     assert response.status_code == 400
     assert "lifetime" in response.json()["detail"].lower()
 
@@ -144,12 +183,12 @@ def test_missing_jwt_claims_rejected():
 
 def test_revoked_agent_cannot_mint():
     client.post("/agents/agent_A/revoke", headers=ADMIN_HEADERS)
-    response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=ADMIN_HEADERS)
+    response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=AGENT_A_HEADERS)
     assert response.status_code == 403
     assert "invalid or revoked" in response.json()["detail"]
 
 def test_instant_revocation_existing_token():
-    token_response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=ADMIN_HEADERS)
+    token_response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=AGENT_A_HEADERS)
     valid_token = token_response.json()["access_token"]
 
     client.post("/agents/agent_A/revoke", headers=ADMIN_HEADERS)
@@ -159,7 +198,7 @@ def test_instant_revocation_existing_token():
     assert "access revoked" in response.json()["detail"].lower()
 
 def test_token_resurrection_blocked():
-    token_response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=ADMIN_HEADERS)
+    token_response = client.post("/oauth/token", params={"agent_id": "agent_A", "requested_scope": "github:repo:write"}, headers=AGENT_A_HEADERS)
     v1_token = token_response.json()["access_token"]
 
     client.post("/agents/agent_A/revoke", headers=ADMIN_HEADERS)
@@ -175,7 +214,7 @@ def test_token_resurrection_blocked():
 # --- SDK RUNTIME GUARD DECORATOR ---
 
 def test_sdk_runtime_guard_injection(monkeypatch):
-    sdk = ScoprClient(admin_key=ADMIN_KEY)
+    sdk = ScoprClient(agent_secret=AGENT_A_SECRET)
     # Reroute SDK HTTP calls through TestClient
     monkeypatch.setattr(sdk.session, "post", lambda url, **kwargs: client.post(url.replace("http://127.0.0.1:8000", ""), **{k: v for k, v in kwargs.items() if k != 'timeout'}))
     
@@ -203,11 +242,21 @@ def test_create_agent_and_mint():
     )
     assert response.status_code == 201
     assert response.json()["scopes"] == ["github:repo:read"]
+    client_secret = response.json()["client_secret"]
+    assert client_secret
+
+    # Only the hash is stored, never the secret itself.
+    with sqlite3.connect(main.DB_FILE) as conn:
+        stored = conn.execute(
+            "SELECT client_secret_hash FROM agents WHERE agent_id = 'agent_C'"
+        ).fetchone()[0]
+    assert stored != client_secret
+    assert stored == main.hash_agent_secret(client_secret)
 
     token_response = client.post(
         "/oauth/token",
         params={"agent_id": "agent_C", "requested_scope": "github:repo:read"},
-        headers=ADMIN_HEADERS,
+        headers={"X-Agent-Secret": client_secret},
     )
     assert token_response.status_code == 200
 
@@ -265,6 +314,100 @@ def test_missing_scope_claim_rejected():
 
     response = client.post("/resource/github/commit", headers={"Authorization": f"Bearer {bad_token}"})
     assert response.status_code == 401
+
+
+# --- SECRET ROTATION, REACTIVATION & STRUCTURED AUDIT ---
+
+def test_rotate_secret_invalidates_old_secret_and_tokens():
+    token_response = client.post(
+        "/oauth/token",
+        params={"agent_id": "agent_A", "requested_scope": "github:repo:write"},
+        headers=AGENT_A_HEADERS,
+    )
+    old_token = token_response.json()["access_token"]
+
+    rotate = client.post("/agents/agent_A/rotate-secret", headers=ADMIN_HEADERS)
+    assert rotate.status_code == 200
+    new_secret = rotate.json()["client_secret"]
+    assert new_secret and new_secret != AGENT_A_SECRET
+
+    # Old secret can no longer mint.
+    old_mint = client.post(
+        "/oauth/token",
+        params={"agent_id": "agent_A", "requested_scope": "github:repo:write"},
+        headers=AGENT_A_HEADERS,
+    )
+    assert old_mint.status_code == 403
+
+    # Tokens minted before rotation are dead too.
+    resource = client.post("/resource/github/commit", headers={"Authorization": f"Bearer {old_token}"})
+    assert resource.status_code == 401
+
+    # New secret mints fine.
+    new_mint = client.post(
+        "/oauth/token",
+        params={"agent_id": "agent_A", "requested_scope": "github:repo:write"},
+        headers={"X-Agent-Secret": new_secret},
+    )
+    assert new_mint.status_code == 200
+
+
+def test_reactivate_keeps_old_tokens_dead():
+    token_response = client.post(
+        "/oauth/token",
+        params={"agent_id": "agent_A", "requested_scope": "github:repo:write"},
+        headers=AGENT_A_HEADERS,
+    )
+    old_token = token_response.json()["access_token"]
+
+    client.post("/agents/agent_A/revoke", headers=ADMIN_HEADERS)
+    reactivate = client.post("/agents/agent_A/reactivate", headers=ADMIN_HEADERS)
+    assert reactivate.status_code == 200
+
+    resource = client.post("/resource/github/commit", headers={"Authorization": f"Bearer {old_token}"})
+    assert resource.status_code == 401
+
+    # But the agent can mint fresh tokens again.
+    fresh = client.post(
+        "/oauth/token",
+        params={"agent_id": "agent_A", "requested_scope": "github:repo:write"},
+        headers=AGENT_A_HEADERS,
+    )
+    assert fresh.status_code == 200
+
+
+def test_structured_json_audit_events(capsys):
+    # A denial and a success both land as structured JSON lines + DB rows.
+    client.post(
+        "/oauth/token",
+        params={"agent_id": "agent_A", "requested_scope": "system:admin:all"},
+        headers=AGENT_A_HEADERS,
+    )
+    client.post(
+        "/oauth/token",
+        params={"agent_id": "agent_A", "requested_scope": "github:repo:write"},
+        headers=AGENT_A_HEADERS,
+    )
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    events = [json.loads(line) for line in lines]
+    denied = [e for e in events if e["event_type"] == "token_denied"]
+    issued = [e for e in events if e["event_type"] == "token_issued"]
+    assert denied and denied[-1]["outcome"] == "denied"
+    assert denied[-1]["scope"] == "system:admin:all"
+    assert denied[-1]["details"]["reason"] == "scope_not_authorized"
+    assert issued and issued[-1]["outcome"] == "success"
+    for event in events:
+        assert event["event_id"] and event["timestamp"] and event["agent_id"]
+        # Secrets and tokens never appear in the audit trail.
+        assert AGENT_A_SECRET not in json.dumps(event)
+
+    with sqlite3.connect(main.DB_FILE) as conn:
+        rows = conn.execute(
+            "SELECT event_type, outcome, scope, details FROM audit_logs WHERE agent_id = 'agent_A'"
+        ).fetchall()
+    assert any(r[0] == "token_denied" and r[1] == "denied" for r in rows)
+    assert any(r[0] == "token_issued" and r[1] == "success" for r in rows)
 
 
 def teardown_module(module):

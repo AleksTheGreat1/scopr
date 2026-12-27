@@ -3,21 +3,47 @@ import inspect
 from typing import Any, Callable, Dict, Optional, Tuple
 import requests
 
+
 class ScoprClient:
+    """Client for one agent identity.
+
+    Since v0.3.0 the SDK authenticates with the agent's own secret
+    (``agent_secret``), issued once at provisioning. It deliberately never
+    holds the global admin key: a compromised agent process can only ever
+    mint tokens for itself, within its own granted scopes.
+
+    Admin operations (provisioning, revocation) take the admin key as an
+    explicit argument so it is never stored on the client.
+    """
+
     def __init__(
         self,
         base_url: str = "http://127.0.0.1:8000",
-        admin_key: Optional[str] = None,
+        agent_secret: Optional[str] = None,
         timeout: float = 5.0,
+        admin_key: Optional[str] = None,
     ):
         self.base_url = base_url.rstrip("/")
-        self.admin_key = admin_key
+        self.agent_secret = agent_secret
         self.timeout = timeout
+        # Deprecated (pre-v0.3.0): accepted for compatibility but never sent.
+        # Token minting now requires the per-agent secret.
+        self._deprecated_admin_key = admin_key
         self._cached_tokens: Dict[Tuple[str, str], str] = {}
         self.session = requests.Session()
 
+    def _detail(self, response) -> str:
+        try:
+            return response.json().get("detail", response.text)
+        except Exception:
+            return response.text
+
     def get_token(self, agent_id: str, scope: str, expires_in_minutes: int = 15) -> str:
-        headers = {"X-Admin-Key": self.admin_key} if self.admin_key else {}
+        if not self.agent_secret:
+            raise PermissionError(
+                "Scopr Auth Failed: no agent_secret configured. Provision the agent "
+                "and pass its client_secret to ScoprClient(agent_secret=...)."
+            )
         response = self.session.post(
             f"{self.base_url}/oauth/token",
             params={
@@ -25,13 +51,12 @@ class ScoprClient:
                 "requested_scope": scope,
                 "expires_in_minutes": expires_in_minutes,
             },
-            headers=headers,
+            headers={"X-Agent-Secret": self.agent_secret},
             timeout=self.timeout,
         )
 
         if response.status_code != 200:
-            detail = response.json().get("detail", response.text)
-            raise PermissionError(f"Scopr Auth Failed: {detail}")
+            raise PermissionError(f"Scopr Auth Failed: {self._detail(response)}")
 
         data = response.json()
         token = data["access_token"]
@@ -46,8 +71,7 @@ class ScoprClient:
             timeout=self.timeout,
         )
         if response.status_code != 200:
-            detail = response.json().get("detail", response.text)
-            raise PermissionError(f"Scopr Verification Failed: {detail}")
+            raise PermissionError(f"Scopr Verification Failed: {self._detail(response)}")
         return response.json()
 
     def execute_action(
@@ -104,4 +128,49 @@ class ScoprClient:
 
             return wrapper
         return decorator
-    
+
+    # --- Admin helpers (admin key passed explicitly, never stored) ---
+
+    def provision_agent(self, admin_key: str, agent_id: str, owner_id: str, scopes=None) -> dict:
+        """Provision an agent. The response contains its client_secret, shown once."""
+        response = self.session.post(
+            f"{self.base_url}/agents",
+            json={"agent_id": agent_id, "owner_id": owner_id, "scopes": list(scopes or [])},
+            headers={"X-Admin-Key": admin_key},
+            timeout=self.timeout,
+        )
+        if response.status_code != 201:
+            raise RuntimeError(f"Scopr provisioning failed: {self._detail(response)}")
+        return response.json()
+
+    def rotate_secret(self, admin_key: str, agent_id: str) -> dict:
+        response = self.session.post(
+            f"{self.base_url}/agents/{agent_id}/rotate-secret",
+            headers={"X-Admin-Key": admin_key},
+            timeout=self.timeout,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Scopr secret rotation failed: {self._detail(response)}")
+        return response.json()
+
+    def reactivate_agent(self, admin_key: str, agent_id: str) -> dict:
+        response = self.session.post(
+            f"{self.base_url}/agents/{agent_id}/reactivate",
+            headers={"X-Admin-Key": admin_key},
+            timeout=self.timeout,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Scopr reactivation failed: {self._detail(response)}")
+        return response.json()
+
+    def revoke_agent(self, admin_key: str, agent_id: str) -> dict:
+        """Instant kill-switch for an agent (admin only)."""
+        response = self.session.post(
+            f"{self.base_url}/agents/{agent_id}/revoke",
+            headers={"X-Admin-Key": admin_key},
+            timeout=self.timeout,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Scopr revocation failed: {self._detail(response)}")
+        self._cached_tokens = {k: v for k, v in self._cached_tokens.items() if k[0] != agent_id}
+        return response.json()

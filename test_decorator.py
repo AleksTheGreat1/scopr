@@ -2,8 +2,8 @@ import os
 
 from scopr.sdk.scopr_sdk import ScoprClient
 
-# Initialize the Scopr client (admin key from the environment)
-scopr = ScoprClient("http://127.0.0.1:8000", admin_key=os.getenv("SCOPR_ADMIN_KEY"))
+# Initialize the Scopr client (agent secret from the environment)
+scopr = ScoprClient("http://127.0.0.1:8000", agent_secret=os.getenv("SCOPR_AGENT_SECRET"))
 AGENT_ID = "agent_123"
 SCOPE = "github:repo:write"
 

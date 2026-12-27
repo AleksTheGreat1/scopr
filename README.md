@@ -4,7 +4,7 @@
 
 When you give an AI agent access to your system tools — GitHub, a database, a server — handing it a permanent API key is a serious security risk. Scopr acts as an intermediary authorization layer: it issues time-boxed, scope-limited JWTs to agents and forces them to re-authenticate before executing sensitive actions, giving you an instant kill-switch if an agent goes rogue.
 
-> **Status: v0.2.1 — Active development.** Core authorization, token versioning, revocation, and audit logging are implemented and covered by tests, but Scopr has not yet had independent security review. See "Security Limitations & Known Assumptions" below before using this with anything sensitive.
+> **Status: v0.3.0 — Active development.** Per-agent credentials, scoped token minting, token versioning, instant revocation, and structured JSON audit logging are implemented and covered by tests, but Scopr has not yet had independent security review. See "Security Limitations & Known Assumptions" below before using this with anything sensitive.
 
 ---
 
@@ -13,8 +13,8 @@ When you give an AI agent access to your system tools — GitHub, a database, a 
 * **🔐 Scoped Authorization** — Agents only get access to the specific tools they need, e.g. `github:repo:write`, instead of a full-access credential.
 * **⏱️ Time-Boxed Tokens** — JWT access tokens expire automatically (default 15 minutes, max 60 minutes).
 * **⚡ Instant Kill-Switch** — Revoking an agent invalidates its access on the very next action, even for tokens already issued — and token versioning ensures a reactivated agent can't resurrect old, pre-revocation tokens.
-* **📋 Structured Event Audit Logging** — Every token minted, action executed, and revocation triggered is logged to a local SQLite database for inspection.
-* **🔑 Dual-Key Admin Security** — Token issuance and revocation require a dedicated admin key, kept separate from the key used to sign JWTs, so agent identity alone is never enough to mint or kill access.
+* **📋 Structured JSON Audit Telemetry** — Every security decision, denials included, is emitted as a JSON line to stdout (SIEM-ready) and stored in SQLite with event ID, timestamp, agent, scope, and outcome.
+* **🪪 Per-Agent Credentials** — Each agent gets its own secret at provisioning (shown once, stored only as a hash). Minting requires that agent's secret, so a compromised agent can only ever authenticate as itself. The global admin key is reserved for provisioning, rotation, and revocation — it cannot mint tokens.
 * **💻 Zero Vendor Lock-In** — Fully local and self-hosted via FastAPI; no external service dependency.
 
 ---
@@ -59,7 +59,7 @@ pip install -e .
 
 ### 2. Set Your Security Keys
 
-Scopr requires two distinct keys: one for signing JWTs, and one for authorizing administrative actions (minting tokens, revoking agents). Set them in your environment, or in a `.env` file in the root directory:
+Scopr requires two distinct server keys: one for signing JWTs, and one admin key for provisioning, rotation, and revocation. Agents authenticate with their own per-agent secret, issued in step 4. Set them in your environment, or in a `.env` file in the root directory:
 
 ```bash
 export SCOPR_JWT_SECRET="your_super_secure_jwt_signing_key_here"
@@ -91,6 +91,12 @@ curl -X POST http://127.0.0.1:8000/agents \
   -d '{"agent_id": "agent_123", "owner_id": "owner_1", "scopes": ["github:repo:write"]}'
 ```
 
+The response contains the agent's `client_secret`, shown **once** — only its hash is stored. Save it in the agent's environment:
+
+```bash
+export SCOPR_AGENT_SECRET="the_client_secret_from_the_response"
+```
+
 Grant an additional scope later with:
 
 ```bash
@@ -112,8 +118,9 @@ Scopr is designed to make protecting an agent tool as simple as adding a decorat
 import os
 from scopr.sdk.scopr_sdk import ScoprClient
 
-# Initialize the client with your admin key
-scopr = ScoprClient(admin_key=os.getenv("SCOPR_ADMIN_KEY"))
+# Initialize the client with the agent's own secret (issued at provisioning).
+# The SDK never holds the global admin key.
+scopr = ScoprClient(agent_secret=os.getenv("SCOPR_AGENT_SECRET"))
 
 AGENT_ID = "agent_123"
 REQUIRED_SCOPE = "github:repo:write"
@@ -174,16 +181,44 @@ curl -X POST http://127.0.0.1:8000/agents/agent_123/revoke \
 
 Once revoked, any protected operation — including with a token issued *before* revocation — is rejected on its next use. Token versioning means this holds even if the agent is later reactivated: previously issued tokens stay invalid permanently, and a fresh token must be minted.
 
-> **Note:** For local testing, you can restore an agent's active status directly:
-> ```bash
-> sqlite3 scopr/server/scopr.db "UPDATE agents SET status = 'active' WHERE agent_id = 'agent_123';"
-> ```
+To bring an agent back, use the admin-gated reactivate endpoint — pre-revocation tokens stay invalid, and the agent must mint fresh ones:
+
+```bash
+curl -X POST http://127.0.0.1:8000/agents/agent_123/reactivate \
+  -H "X-Admin-Key: your_admin_endpoint_password_here"
+```
+
+If an agent's secret is lost or leaked, rotate it (this also kills every outstanding token):
+
+```bash
+curl -X POST http://127.0.0.1:8000/agents/agent_123/rotate-secret \
+  -H "X-Admin-Key: your_admin_endpoint_password_here"
+```
 
 ---
 
+## Structured Audit Telemetry
+
+Every security decision — token issued, token denied, resource accessed, agent revoked, secret rotated — is emitted as a single JSON line to stdout and stored in the `audit_logs` table. Denials are logged with the same care as successes, because a blocked attempt is exactly what a security team wants to see:
+
+```json
+{"event_id":"ba27cc2c-...","timestamp":"2026-12-28T08:03:41Z","agent_id":"crm_agent","event_type":"token_denied","outcome":"denied","scope":"crm:delete","description":"Scope 'crm:delete' not authorized for this agent.","details":{"reason":"scope_not_authorized"}}
+```
+
+Secrets and tokens are never included. Set `SCOPR_AUDIT_STDOUT=false` to silence the stdout stream (SQLite logging continues).
+
+## Prompt-Injection Honeypot Demo
+
+`examples/prompt_injection_honeypot.py` runs a mock CRM agent provisioned with `crm:read` only. It encounters an indirect prompt injection in a customer note telling it to delete every record, attempts the out-of-scope `crm:delete`, and Scopr blocks it before the tool ever runs. The operator then revokes the agent live, and even its legitimate read access stops instantly:
+
+```bash
+export SCOPR_ADMIN_KEY="your_admin_endpoint_password_here"
+python examples/prompt_injection_honeypot.py
+```
+
 ## Security & Testing
 
-Scopr ships with a `pytest` suite covering agent provisioning, token tampering, scope escalation, cross-agent access, token lifetime limits, missing/invalid JWT claims, token resurrection after reactivation, and instant revocation edge cases — using an isolated temporary database per run.
+Scopr ships with a 23-test `pytest` suite covering per-agent credentials (wrong-secret, cross-agent secret theft, admin-key-cannot-mint), secret rotation, agent provisioning, token tampering, scope escalation, token lifetime limits, missing/invalid JWT claims, token resurrection after reactivation, structured audit events, and instant revocation edge cases — using an isolated temporary database per run.
 
 ```bash
 pytest test_security.py -v
@@ -191,12 +226,13 @@ pytest test_security.py -v
 
 ---
 
-## Security Limitations & Known Assumptions (v0.2.1)
+## Security Limitations & Known Assumptions (v0.3.0)
 
-While Scopr hardens agent execution with time-boxed, verified JWTs and instant revocation, the following architectural assumptions remain unaddressed in the current version:
+While Scopr hardens agent execution with per-agent credentials, time-boxed verified JWTs, and instant revocation, the following architectural assumptions remain unaddressed in the current version:
 
-1. **Shared Admin Key:** A single `SCOPR_ADMIN_KEY` is used globally to mint tokens and revoke agents. If this key is compromised, an attacker can mint tokens for *any* registered agent. Future versions will introduce per-agent client credentials (Client ID / Client Secret) for token minting, reserving the global Admin Key strictly for provisioning and revocation.
-2. **Bearer-Token Replay:** JWTs are standard bearer tokens. If a token is intercepted mid-flight, it can be replayed against the protected resource until it expires (max 60 minutes) or the agent is revoked. Future updates will explore Proof-of-Possession (PoP) or mTLS-bound tokens for highly sensitive environments.
+1. **Bearer-Token Replay:** JWTs are standard bearer tokens. If a token is intercepted mid-flight, it can be replayed against the protected resource until it expires (max 60 minutes) or the agent is revoked. Future updates will explore Proof-of-Possession (PoP) or mTLS-bound tokens for highly sensitive environments.
+2. **Admin Key Compromise:** The global `SCOPR_ADMIN_KEY` can no longer mint tokens, but it can still provision agents, grant scopes, rotate secrets, and revoke agents. Treat it like a root credential and keep it out of agent processes entirely.
+3. **In-Scope Misuse:** Scopr enforces *which* actions an agent may take, not whether an in-scope action is wise. An agent with `crm:read` can still read everything that scope allows — scope design and argument-level policy remain the operator's job.
 
 ---
 
@@ -212,6 +248,8 @@ scopr/
 │   └── sdk/
 │       └── scopr_sdk.py
 │
+├── examples/
+│   └── prompt_injection_honeypot.py
 ├── test_security.py
 ├── demo_agent.py
 ├── agent_client.py
@@ -228,7 +266,9 @@ scopr/
 
 * [x] Split admin key from JWT signing key
 * [x] Token versioning (prevents resurrected tokens after reactivation)
-* [ ] Per-agent credentials (move off a single shared admin key)
+* [x] Per-agent credentials (admin key can no longer mint tokens)
+* [x] Structured JSON audit telemetry (stdout + SQLite, denials included)
+* [x] Prompt-injection honeypot demo
 * [ ] Proof-of-Possession / mTLS-bound tokens
 * [ ] OAuth provider integrations
 * [ ] More granular, policy-based permissions

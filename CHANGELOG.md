@@ -1,0 +1,59 @@
+# Changelog
+
+## v0.3.0 — 2026-12-28
+
+### Security
+- **Per-agent credentials.** Each agent is issued its own client secret at
+  provisioning, shown once and stored only as a SHA-256 hash. Token minting
+  (`POST /oauth/token`) now requires that agent's secret via the
+  `X-Agent-Secret` header. The global admin key can no longer mint tokens —
+  it is reserved for provisioning, scope grants, secret rotation, and
+  revocation. A compromised agent process can only ever authenticate as
+  itself, within its own granted scopes.
+- **Secret rotation** (`POST /agents/{id}/rotate-secret`): issues a new
+  secret and increments `token_version`, so the old secret and every
+  outstanding token stop working immediately.
+- **Reactivation endpoint** (`POST /agents/{id}/reactivate`): returns a
+  revoked agent to active status while pre-revocation tokens stay invalid.
+- **Structured JSON audit telemetry.** Every security decision — including
+  denials — is emitted as a JSON line to stdout (SIEM-ready) and stored in
+  SQLite with event ID, ISO-8601 timestamp, agent, scope, outcome, and
+  structured details. Secrets and tokens are never logged. Set
+  `SCOPR_AUDIT_STDOUT=false` to silence stdout.
+- Existing databases are migrated in place on startup (new columns added);
+  agents provisioned before v0.3.0 need a secret rotation before they can
+  mint tokens again.
+
+### Added
+- Prompt-injection honeypot demo (`examples/prompt_injection_honeypot.py`):
+  a read-only CRM agent follows an injected instruction to delete records,
+  Scopr blocks the out-of-scope call before the tool runs, and a live
+  revocation cuts off even its legitimate access.
+- SDK admin helpers (`provision_agent`, `rotate_secret`, `reactivate_agent`,
+  `revoke_agent`) that take the admin key explicitly and never store it.
+- 5 new tests (23 total): wrong-secret, cross-agent secret theft,
+  admin-key-cannot-mint, secret rotation, reactivation, and structured
+  audit events.
+
+### Changed (breaking)
+- SDK: `ScoprClient(agent_secret=...)` replaces `admin_key=...` for token
+  minting. Demo scripts now read `SCOPR_AGENT_SECRET` from the environment.
+
+## v0.2.1 — 2026-12-28
+
+- Fixed schema drift: `schema.sql` now mirrors the real database and the
+  quickstart no longer requires manual DB initialisation.
+- Added admin-gated agent provisioning (`POST /agents`,
+  `POST /agents/{id}/scopes`).
+- SDK decorator asserts the verified token matches the exact agent/scope;
+  `scope` and `owner` are required JWT claims.
+- Fixed `.env.example` (`SCOPR_JWT_SECRET`), demo scripts pass credentials
+  from the environment, added MIT `LICENSE`.
+
+## v0.2.0
+
+- Dual-key separation (JWT signing vs admin), `hmac.compare_digest` admin
+  checks, strict JWT claim validation, token lifetimes capped at 1–60
+  minutes, token versioning so revoked agents' tokens cannot be
+  resurrected, SDK runtime guard decorator with auth-context injection,
+  and a 13-test adversarial pytest suite.

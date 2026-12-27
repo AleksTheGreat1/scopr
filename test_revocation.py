@@ -3,10 +3,10 @@ import os
 import requests
 from scopr.sdk.scopr_sdk import ScoprClient
 
-# Initialize Scopr client and server base URL (admin key from the environment)
+# Initialize Scopr client (agent secret from env; admin key only for revocation)
 BASE_URL = "http://127.0.0.1:8000"
 ADMIN_HEADERS = {"X-Admin-Key": os.getenv("SCOPR_ADMIN_KEY", "")}
-scopr = ScoprClient(BASE_URL, admin_key=os.getenv("SCOPR_ADMIN_KEY"))
+scopr = ScoprClient(BASE_URL, agent_secret=os.getenv("SCOPR_AGENT_SECRET"))
 AGENT_ID = "agent_123"
 SCOPE = "github:repo:write"
 
