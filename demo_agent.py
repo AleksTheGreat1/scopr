@@ -1,8 +1,9 @@
 import os
 from scopr.sdk.scopr_sdk import ScoprClient
 
-# Initialize the Scopr client pointing to your local server
-scopr = ScoprClient()
+# Initialize the Scopr client pointing to your local server.
+# The admin key is read from the environment (see .env.example).
+scopr = ScoprClient(admin_key=os.getenv("SCOPR_ADMIN_KEY"))
 
 AGENT_ID = "agent_123"
 REQUIRED_SCOPE = "github:repo:write"

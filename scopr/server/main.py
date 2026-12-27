@@ -1,5 +1,6 @@
 from fastapi import FastAPI, HTTPException, Depends, Security
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHeader
+from pydantic import BaseModel, Field, field_validator
 import sqlite3
 import jwt
 import datetime
@@ -10,7 +11,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version="0.2.0")
+app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version="0.2.1")
 security = HTTPBearer()
 
 JWT_SECRET = os.getenv("SCOPR_JWT_SECRET")
@@ -78,6 +79,94 @@ def log_audit_event(agent_id: str, event_type: str, description: str):
         # Avoid crashing primary auth flows if audit logging experiences disk lock
         pass
 
+class AgentCreate(BaseModel):
+    agent_id: str = Field(..., min_length=1)
+    owner_id: str = Field(..., min_length=1)
+    scopes: list[str] = Field(default_factory=list)
+
+    @field_validator("agent_id", "owner_id")
+    @classmethod
+    def strip_non_empty(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("scopes")
+    @classmethod
+    def clean_scopes(cls, scopes: list[str]) -> list[str]:
+        cleaned = []
+        for scope in scopes:
+            scope = scope.strip()
+            if not scope or any(char.isspace() for char in scope):
+                raise ValueError("scopes must be non-empty and contain no spaces")
+            if scope not in cleaned:
+                cleaned.append(scope)
+        return cleaned
+
+
+class ScopeGrant(BaseModel):
+    scope: str = Field(..., min_length=1)
+
+    @field_validator("scope")
+    @classmethod
+    def clean_scope(cls, scope: str) -> str:
+        scope = scope.strip()
+        if not scope or any(char.isspace() for char in scope):
+            raise ValueError("scope must be non-empty and contain no spaces")
+        return scope
+
+
+@app.post("/agents", status_code=201)
+def create_agent(agent: AgentCreate, admin_key: str = Depends(verify_admin)):
+    """Provision a new agent and its initial scopes (admin only)."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT agent_id FROM agents WHERE agent_id = ?", (agent.agent_id,))
+        if cursor.fetchone():
+            raise HTTPException(status_code=409, detail=f"Agent '{agent.agent_id}' already exists.")
+
+        cursor.execute(
+            "INSERT INTO agents (agent_id, owner_id, status, token_version) VALUES (?, ?, 'active', 1)",
+            (agent.agent_id, agent.owner_id),
+        )
+        cursor.executemany(
+            "INSERT INTO agent_scopes (agent_id, scope) VALUES (?, ?)",
+            [(agent.agent_id, scope) for scope in agent.scopes],
+        )
+        conn.commit()
+
+    log_audit_event(agent.agent_id, "agent_created", f"Agent provisioned with scopes: {', '.join(agent.scopes) or 'none'}")
+    return {
+        "status": "success",
+        "agent_id": agent.agent_id,
+        "owner_id": agent.owner_id,
+        "agent_status": "active",
+        "scopes": agent.scopes,
+    }
+
+
+@app.post("/agents/{agent_id}/scopes")
+def grant_scope(agent_id: str, grant: ScopeGrant, admin_key: str = Depends(verify_admin)):
+    """Grant an additional scope to an existing agent (admin only)."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT agent_id FROM agents WHERE agent_id = ?", (agent_id,))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="Agent not found.")
+
+        cursor.execute(
+            "INSERT OR IGNORE INTO agent_scopes (agent_id, scope) VALUES (?, ?)",
+            (agent_id, grant.scope),
+        )
+        added = cursor.rowcount > 0
+        conn.commit()
+
+    if added:
+        log_audit_event(agent_id, "scope_granted", f"Granted scope: {grant.scope}")
+    return {"status": "success", "agent_id": agent_id, "scope": grant.scope, "added": added}
+
+
 @app.post("/oauth/token")
 def generate_agent_token(
     agent_id: str,
@@ -144,7 +233,7 @@ def verify_active_token(credentials: HTTPAuthorizationCredentials = Depends(secu
             algorithms=["HS256"],
             issuer="scopr",
             audience="scopr-resource",
-            options={"require": ["exp", "iat", "iss", "aud", "sub", "token_version", "jti"]},
+            options={"require": ["exp", "iat", "iss", "aud", "sub", "owner", "scope", "token_version", "jti"]},
         )
 
         agent_id = payload["sub"]

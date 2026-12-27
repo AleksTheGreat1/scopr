@@ -1,7 +1,9 @@
+import os
+
 from scopr.sdk.scopr_sdk import ScoprClient
 
-# Initialize the Tether client
-scopr = ScoprClient("http://127.0.0.1:8000")
+# Initialize the Scopr client (admin key from the environment)
+scopr = ScoprClient("http://127.0.0.1:8000", admin_key=os.getenv("SCOPR_ADMIN_KEY"))
 AGENT_ID = "agent_123"
 SCOPE = "github:repo:write"
 

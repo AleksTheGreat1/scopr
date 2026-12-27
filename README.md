@@ -4,7 +4,7 @@
 
 When you give an AI agent access to your system tools — GitHub, a database, a server — handing it a permanent API key is a serious security risk. Scopr acts as an intermediary authorization layer: it issues time-boxed, scope-limited JWTs to agents and forces them to re-authenticate before executing sensitive actions, giving you an instant kill-switch if an agent goes rogue.
 
-> **Status: v0.2.0 — Active development.** Core authorization, token versioning, revocation, and audit logging are implemented and covered by tests, but Scopr has not yet had independent security review. See "Security Limitations & Known Assumptions" below before using this with anything sensitive.
+> **Status: v0.2.1 — Active development.** Core authorization, token versioning, revocation, and audit logging are implemented and covered by tests, but Scopr has not yet had independent security review. See "Security Limitations & Known Assumptions" below before using this with anything sensitive.
 
 ---
 
@@ -66,13 +66,9 @@ export SCOPR_JWT_SECRET="your_super_secure_jwt_signing_key_here"
 export SCOPR_ADMIN_KEY="your_admin_endpoint_password_here"
 ```
 
-### 3. Initialize the Database
+### 3. Start the Server
 
-```bash
-sqlite3 scopr/server/scopr.db < scopr/server/schema.sql
-```
-
-### 4. Start the Server
+The SQLite database and its tables are created automatically on startup — no manual database setup is needed.
 
 ```bash
 uvicorn scopr.server.main:app --reload
@@ -82,6 +78,26 @@ Interactive API docs will be available at:
 
 ```text
 http://127.0.0.1:8000/docs
+```
+
+### 4. Provision an Agent
+
+Register an agent and the scopes it is allowed to request (admin key required):
+
+```bash
+curl -X POST http://127.0.0.1:8000/agents \
+  -H "X-Admin-Key: your_admin_endpoint_password_here" \
+  -H "Content-Type: application/json" \
+  -d '{"agent_id": "agent_123", "owner_id": "owner_1", "scopes": ["github:repo:write"]}'
+```
+
+Grant an additional scope later with:
+
+```bash
+curl -X POST http://127.0.0.1:8000/agents/agent_123/scopes \
+  -H "X-Admin-Key: your_admin_endpoint_password_here" \
+  -H "Content-Type: application/json" \
+  -d '{"scope": "github:repo:read"}'
 ```
 
 ---
@@ -167,7 +183,7 @@ Once revoked, any protected operation — including with a token issued *before*
 
 ## Security & Testing
 
-Scopr ships with a `pytest` suite covering token tampering, scope escalation, cross-agent access, token lifetime limits, missing/invalid JWT claims, token resurrection after reactivation, and instant revocation edge cases — using an isolated temporary database per run.
+Scopr ships with a `pytest` suite covering agent provisioning, token tampering, scope escalation, cross-agent access, token lifetime limits, missing/invalid JWT claims, token resurrection after reactivation, and instant revocation edge cases — using an isolated temporary database per run.
 
 ```bash
 pytest test_security.py -v
@@ -175,7 +191,7 @@ pytest test_security.py -v
 
 ---
 
-## Security Limitations & Known Assumptions (v0.2.0)
+## Security Limitations & Known Assumptions (v0.2.1)
 
 While Scopr hardens agent execution with time-boxed, verified JWTs and instant revocation, the following architectural assumptions remain unaddressed in the current version:
 
@@ -197,7 +213,11 @@ scopr/
 │       └── scopr_sdk.py
 │
 ├── test_security.py
+├── demo_agent.py
+├── agent_client.py
 ├── pyproject.toml
+├── requirements.txt
+├── .env.example
 ├── README.md
 └── LICENSE
 ```

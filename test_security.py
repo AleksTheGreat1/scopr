@@ -193,6 +193,80 @@ def test_sdk_runtime_guard_injection(monkeypatch):
     assert called["scopr_auth"]["agent_id"] == "agent_A"
     assert called["scopr_auth"]["granted_scope"] == "github:repo:write"
 
+# --- AGENT PROVISIONING ---
+
+def test_create_agent_and_mint():
+    response = client.post(
+        "/agents",
+        json={"agent_id": "agent_C", "owner_id": "owner_1", "scopes": ["github:repo:read"]},
+        headers=ADMIN_HEADERS,
+    )
+    assert response.status_code == 201
+    assert response.json()["scopes"] == ["github:repo:read"]
+
+    token_response = client.post(
+        "/oauth/token",
+        params={"agent_id": "agent_C", "requested_scope": "github:repo:read"},
+        headers=ADMIN_HEADERS,
+    )
+    assert token_response.status_code == 200
+
+
+def test_create_agent_duplicate_rejected():
+    response = client.post(
+        "/agents",
+        json={"agent_id": "agent_A", "owner_id": "owner_1", "scopes": []},
+        headers=ADMIN_HEADERS,
+    )
+    assert response.status_code == 409
+
+
+def test_create_agent_requires_admin_key():
+    response = client.post(
+        "/agents",
+        json={"agent_id": "agent_D", "owner_id": "owner_1", "scopes": ["system:admin:all"]},
+        headers={"X-Admin-Key": "wrong_key"},
+    )
+    assert response.status_code == 403
+
+
+def test_grant_scope_to_existing_agent():
+    response = client.post(
+        "/agents/agent_B/scopes",
+        json={"scope": "github:repo:write"},
+        headers=ADMIN_HEADERS,
+    )
+    assert response.status_code == 200
+    assert response.json()["added"] is True
+
+    # Granting the same scope again is idempotent.
+    again = client.post(
+        "/agents/agent_B/scopes",
+        json={"scope": "github:repo:write"},
+        headers=ADMIN_HEADERS,
+    )
+    assert again.status_code == 200
+    assert again.json()["added"] is False
+
+
+def test_missing_scope_claim_rejected():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    bad_payload = {
+        "sub": "agent_A",
+        "owner": "owner_1",
+        "iss": "scopr",
+        "aud": "scopr-resource",
+        "jti": "dummy-no-scope-jti",
+        "token_version": 1,
+        "iat": now,
+        "exp": now + datetime.timedelta(minutes=15),
+    }
+    bad_token = jwt.encode(bad_payload, JWT_SECRET, algorithm="HS256")
+
+    response = client.post("/resource/github/commit", headers={"Authorization": f"Bearer {bad_token}"})
+    assert response.status_code == 401
+
+
 def teardown_module(module):
     os.close(temp_db_fd)
     os.remove(temp_db_path)

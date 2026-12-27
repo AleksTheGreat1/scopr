@@ -2,6 +2,7 @@
 scopr_env/
 venv/
 env/
+.venv/
 
 # Secrets
 .env

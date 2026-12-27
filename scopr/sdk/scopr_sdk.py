@@ -85,6 +85,15 @@ class ScoprClient:
                 token = self.get_token(agent_id, scope)
                 verified = self.verify_token(token)
 
+                # Defence in depth: never run the tool unless the verified
+                # token is for exactly this agent and scope.
+                if verified.get("agent_id") != agent_id or verified.get("granted_scope") != scope:
+                    raise PermissionError(
+                        "Scopr Verification Failed: token agent/scope mismatch "
+                        f"(expected {agent_id}/{scope}, got "
+                        f"{verified.get('agent_id')}/{verified.get('granted_scope')})"
+                    )
+
                 # Dynamically inject the verified context if the tool accepts it
                 if "scopr_token" in sig.parameters:
                     kwargs["scopr_token"] = token

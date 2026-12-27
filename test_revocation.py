@@ -1,9 +1,12 @@
+import os
+
 import requests
 from scopr.sdk.scopr_sdk import ScoprClient
 
-# Initialize Scoprr client and server base URL
+# Initialize Scopr client and server base URL (admin key from the environment)
 BASE_URL = "http://127.0.0.1:8000"
-scopr = ScoprClient(BASE_URL)
+ADMIN_HEADERS = {"X-Admin-Key": os.getenv("SCOPR_ADMIN_KEY", "")}
+scopr = ScoprClient(BASE_URL, admin_key=os.getenv("SCOPR_ADMIN_KEY"))
 AGENT_ID = "agent_123"
 SCOPE = "github:repo:write"
 
@@ -25,7 +28,7 @@ if __name__ == "__main__":
     print(f"🚨 Revoking agent [{AGENT_ID}] on the server...")
     
     # Hit the server's revocation endpoint directly
-    revoke_res = requests.post(f"{BASE_URL}/agents/{AGENT_ID}/revoke")
+    revoke_res = requests.post(f"{BASE_URL}/agents/{AGENT_ID}/revoke", headers=ADMIN_HEADERS)
     print(f"Server Response: {revoke_res.json()}\n")
 
     print("--- PHASE 3: Post-Revocation Attempt ---")

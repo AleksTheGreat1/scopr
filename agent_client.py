@@ -1,6 +1,9 @@
+import os
+
 import requests
 
 BASE_URL = "http://127.0.0.1:8000"
+ADMIN_HEADERS = {"X-Admin-Key": os.getenv("SCOPR_ADMIN_KEY", "")}
 AGENT_ID = "agent_123"
 SCOPE = "github:repo:write"
 
@@ -9,7 +12,8 @@ print("🤖 AI Agent initiating authentication workflow...")
 # Step 1: Request an access token from Scopr
 token_res = requests.post(
     f"{BASE_URL}/oauth/token",
-    params={"agent_id": AGENT_ID, "requested_scope": SCOPE}
+    params={"agent_id": AGENT_ID, "requested_scope": SCOPE},
+    headers=ADMIN_HEADERS,
 )
 
 if token_res.status_code != 200:
