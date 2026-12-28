@@ -1,0 +1,7 @@
+services:
+  scopr:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      SCOPR_ADMIN_KEY: ${SCOPR_ADMIN_KEY:?set SCOPR_ADMIN_KEY}
+      SCOPR_JWT_SECRET: ${SCOPR_JWT_SECRET:?set SCOPR_JWT_SECRET}

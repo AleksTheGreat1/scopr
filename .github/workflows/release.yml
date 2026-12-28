@@ -1,0 +1,23 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: git archive --format=tar.gz -o scopr-${{ github.ref_name }}.tar.gz HEAD
+      - run: sha256sum scopr-${{ github.ref_name }}.tar.gz > SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: scopr-${{ github.ref_name }}.tar.gz
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            scopr-${{ github.ref_name }}.tar.gz
+            SHA256SUMS.txt
