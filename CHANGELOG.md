@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.6 — 2026-12-29
+
+Agent Referee step 5: signed verdict receipt.
+
+- `GET /contracts/{id}/receipt`: one document proving what was
+  approved, claimed, spent, blocked and verified, HMAC-SHA256 signed.
+- `POST /receipts/verify`: tamper detection for issued receipts.
+- 39 tests passing.
+
 ## v0.3.5 — 2026-12-29
 
 Agent Referee step 3: done-claim verification.

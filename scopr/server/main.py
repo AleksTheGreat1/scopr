@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version=VERSION)
 security = HTTPBearer()
 
@@ -714,6 +714,64 @@ def done_claim(contract_id: str, agent_id: str,
                              "checks_passed": passed, "checks_total": len(results)})
     return {"verdict": verdict, "verdict_id": verdict_id, "contract_id": contract_id,
             "checks": results}
+
+
+@app.get("/contracts/{contract_id}/receipt")
+def contract_receipt(contract_id: str, admin_key: str = Depends(verify_admin)):
+    """Agent Referee step 5: signed verdict receipt for one job.
+
+    One document proving what was approved, claimed, spent, blocked and
+    verified — HMAC-signed so any later edit is detectable. This is the
+    artefact a client, auditor or insurer actually asks for.
+    """
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM task_contracts WHERE contract_id = ?", (contract_id,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Contract not found.")
+        contract = dict(row)
+        contract["scopes"] = json.loads(contract["scopes"])
+        contract["limits"] = json.loads(contract["limits"])
+        cursor.execute("SELECT verdict_id, verdict, checks, created_at FROM verdicts"
+                       " WHERE contract_id = ? ORDER BY created_at", (contract_id,))
+        verdicts = [{**dict(r), "checks": json.loads(r["checks"])} for r in cursor.fetchall()]
+        cursor.execute("SELECT claim_id, resource, intent, mode, status, created_at, expires_at"
+                       " FROM resource_claims WHERE agent_id = ? ORDER BY created_at",
+                       (contract["agent_id"],))
+        claims = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("SELECT event_type, outcome, scope, description, timestamp FROM audit_logs"
+                       " WHERE agent_id = ? ORDER BY id DESC LIMIT 100", (contract["agent_id"],))
+        events = [dict(r) for r in cursor.fetchall()][::-1]
+    receipt = {
+        "receipt_version": 1,
+        "issuer": "Markovski Systems — Agent Referee",
+        "issued_at": time.time(),
+        "contract": contract,
+        "verdicts": verdicts,
+        "resource_claims": claims,
+        "audit_events": events,
+        "final_status": contract["status"],
+        "actions_used": contract["actions_used"],
+        "max_actions": contract["max_actions"],
+    }
+    canonical = json.dumps(receipt, sort_keys=True, default=str)
+    receipt["signature"] = hmac.new(
+        JWT_SECRET.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    receipt["signature_scheme"] = "HMAC-SHA256 over canonical JSON (signature field excluded)"
+    return receipt
+
+
+@app.post("/receipts/verify")
+def verify_receipt(receipt: dict, admin_key: str = Depends(verify_admin)):
+    """Check a receipt has not been edited since issue."""
+    signature = receipt.pop("signature", None)
+    receipt.pop("signature_scheme", None)
+    if not signature:
+        return {"valid": False, "reason": "missing signature"}
+    canonical = json.dumps(receipt, sort_keys=True, default=str)
+    expected = hmac.new(JWT_SECRET.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    return {"valid": hmac.compare_digest(signature, expected)}
 
 
 class ClaimCreate(BaseModel):
