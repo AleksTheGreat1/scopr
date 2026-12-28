@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.2 — 2026-12-29
+
+Proof-of-possession tokens: a stolen token alone is now useless.
+
+- Agents can register an Ed25519 public key at provisioning
+  (`pop_public_key`) or later via `POST /agents/{agent_id}/pop-key`
+  (admin only; registration increments token_version, killing old
+  bearer tokens).
+- Tokens for key-bound agents carry a `cnf` claim; verification requires
+  a fresh signature over method/path/token-id/timestamp/nonce
+  (60-second window, nonce replay rejected, denials audit-logged with
+  `pop_*` reasons).
+- SDK: `generate_pop_keypair()`, `ScoprClient(pop_private_key=...)`
+  signs automatically; `register_pop_key()` admin helper.
+- Agents without a registered key keep the previous bearer flow.
+- 32 tests passing (3 new PoP tests).
+
 ## v0.3.1 — 2026-12-28
 
 Small operability update, preparing for the CyberGuard closed loop.

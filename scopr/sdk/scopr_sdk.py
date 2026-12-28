@@ -6,6 +6,26 @@ import functools
 import inspect
 from typing import Any, Callable, Dict, Optional, Tuple
 import requests
+import base64
+import secrets as _secrets
+import time
+
+
+def generate_pop_keypair():
+    """Generate an Ed25519 proof-of-possession keypair.
+
+    Returns (private_key_b64, public_key_b64) as base64 raw bytes. Register
+    the public key at provisioning (or via register_pop_key); keep the
+    private key with the agent process and pass it to
+    ScoprClient(pop_private_key=...). Tokens then cannot be replayed by
+    anyone who steals the token but not the key.
+    """
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+    key = Ed25519PrivateKey.generate()
+    priv = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return base64.b64encode(priv).decode(), base64.b64encode(pub).decode()
 
 
 class ScoprClient:
@@ -26,9 +46,11 @@ class ScoprClient:
         agent_secret: Optional[str] = None,
         timeout: float = 5.0,
         admin_key: Optional[str] = None,
+        pop_private_key: Optional[str] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.agent_secret = agent_secret
+        self.pop_private_key = pop_private_key
         self.timeout = timeout
         # Deprecated (pre-v0.3.0): accepted for compatibility but never sent.
         # Token minting now requires the per-agent secret.
@@ -67,8 +89,25 @@ class ScoprClient:
         self._cached_tokens[(agent_id, scope)] = token
         return token
 
+    def _pop_headers(self, method: str, path: str, token: str) -> dict:
+        """Sign METHOD\nPATH\nJTI\nTIMESTAMP\nNONCE with the agent's key."""
+        if not self.pop_private_key:
+            return {}
+        import jwt as _jwt
+        jti = _jwt.decode(token, options={"verify_signature": False})["jti"]
+        ts = int(time.time())
+        nonce = _secrets.token_urlsafe(16)
+        message = f"{method}\n{path}\n{jti}\n{ts}\n{nonce}".encode()
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(self.pop_private_key))
+        return {
+            "X-Scopr-PoP": base64.b64encode(key.sign(message)).decode(),
+            "X-Scopr-PoP-Timestamp": str(ts),
+            "X-Scopr-PoP-Nonce": nonce,
+        }
+
     def verify_token(self, token: str) -> dict:
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = {"Authorization": f"Bearer {token}", **self._pop_headers("POST", "/oauth/verify", token)}
         response = self.session.post(
             f"{self.base_url}/oauth/verify",
             headers=headers,
@@ -89,14 +128,14 @@ class ScoprClient:
         if not token:
             token = self.get_token(agent_id, scope)
 
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = {"Authorization": f"Bearer {token}", **self._pop_headers("POST", endpoint, token)}
         url = f"{self.base_url}{endpoint}"
 
         res = self.session.post(url, headers=headers, json=payload or {}, timeout=self.timeout)
 
         if res.status_code == 401:
             token = self.get_token(agent_id, scope)
-            headers = {"Authorization": f"Bearer {token}"}
+            headers = {"Authorization": f"Bearer {token}", **self._pop_headers("POST", endpoint, token)}
             res = self.session.post(url, headers=headers, json=payload or {}, timeout=self.timeout)
 
         if res.status_code != 200:
@@ -152,16 +191,31 @@ class ScoprClient:
                 f"Failed to fetch agent status: {self._detail(response)}")
         return response.json()
 
-    def provision_agent(self, admin_key: str, agent_id: str, owner_id: str, scopes=None) -> dict:
+    def provision_agent(self, admin_key: str, agent_id: str, owner_id: str, scopes=None, pop_public_key: Optional[str] = None) -> dict:
         """Provision an agent. The response contains its client_secret, shown once."""
         response = self.session.post(
             f"{self.base_url}/agents",
-            json={"agent_id": agent_id, "owner_id": owner_id, "scopes": list(scopes or [])},
+            json={"agent_id": agent_id, "owner_id": owner_id, "scopes": list(scopes or []), "pop_public_key": pop_public_key},
             headers={"X-Admin-Key": admin_key},
             timeout=self.timeout,
         )
         if response.status_code != 201:
             raise RuntimeError(f"Scopr provisioning failed: {self._detail(response)}")
+        return response.json()
+
+    def register_pop_key(self, admin_key: str, agent_id: str, public_key: str) -> dict:
+        """Admin: bind an agent to a proof-of-possession public key.
+
+        Invalidates previously minted tokens (token_version increment).
+        """
+        response = self.session.post(
+            f"{self.base_url}/agents/{agent_id}/pop-key",
+            json={"public_key": public_key},
+            headers={"X-Admin-Key": admin_key},
+            timeout=self.timeout,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Scopr PoP key registration failed: {self._detail(response)}")
         return response.json()
 
     def rotate_secret(self, admin_key: str, agent_id: str) -> dict:

@@ -6,7 +6,7 @@
 
 When you give an AI agent access to your system tools — GitHub, a database, a server — handing it a permanent API key is a serious security risk. Scopr acts as an intermediary authorization layer: it issues time-boxed, scope-limited JWTs to agents and forces them to re-authenticate before executing sensitive actions, giving you an instant kill-switch if an agent goes rogue.
 
-> **Status: v0.3.1 — Active development.** Per-agent credentials, scoped token minting, token versioning, instant revocation, and structured JSON audit logging are implemented and covered by tests, but Scopr has not yet had independent security review. See "Security Limitations & Known Assumptions" below before using this with anything sensitive.
+> **Status: v0.3.2 — Active development.** Per-agent credentials, scoped token minting, token versioning, instant revocation, and structured JSON audit logging are implemented and covered by tests, but Scopr has not yet had independent security review. See "Security Limitations & Known Assumptions" below before using this with anything sensitive.
 
 ---
 
@@ -228,11 +228,30 @@ pytest test_security.py -v
 
 ---
 
-## Security Limitations & Known Assumptions (v0.3.1)
+## Proof-of-Possession Tokens (v0.3.2)
+
+Register an Ed25519 public key for an agent and its tokens stop being
+bearer tokens: each token carries a `cnf` binding to the key, and every
+verification must include a fresh signature (method, path, token id,
+timestamp, nonce — 60-second window, nonce replay rejected). Stealing the
+token without the private key gets an attacker nothing.
+
+```python
+from scopr.sdk.scopr_sdk import ScoprClient, generate_pop_keypair
+
+priv, pub = generate_pop_keypair()
+client = ScoprClient(agent_secret=..., pop_private_key=priv)
+# provision with pop_public_key=pub, or register later:
+client.register_pop_key(ADMIN_KEY, "my_agent", pub)  # kills old bearer tokens
+```
+
+---
+
+## Security Limitations & Known Assumptions (v0.3.2)
 
 While Scopr hardens agent execution with per-agent credentials, time-boxed verified JWTs, and instant revocation, the following architectural assumptions remain unaddressed in the current version:
 
-1. **Bearer-Token Replay:** JWTs are standard bearer tokens. If a token is intercepted mid-flight, it can be replayed against the protected resource until it expires (max 60 minutes) or the agent is revoked. Future updates will explore Proof-of-Possession (PoP) or mTLS-bound tokens for highly sensitive environments.
+1. **Bearer-Token Replay (mitigated with PoP):** agents with a registered proof-of-possession key (v0.3.2) get tokens bound to that key (`cnf` claim); verification requires a fresh Ed25519 signature, so a stolen token alone cannot be replayed. Agents *without* a registered key still use plain bearer tokens, replayable until expiry (max 60 minutes) or revocation — register a key for anything sensitive.
 2. **Admin Key Compromise:** The global `SCOPR_ADMIN_KEY` can no longer mint tokens, but it can still provision agents, grant scopes, rotate secrets, and revoke agents. Treat it like a root credential and keep it out of agent processes entirely.
 3. **In-Scope Misuse:** Scopr enforces *which* actions an agent may take, not whether an in-scope action is wise. An agent with `crm:read` can still read everything that scope allows — scope design and argument-level policy remain the operator's job.
 

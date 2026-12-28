@@ -2,7 +2,7 @@
 # Licensed under the Business Source License 1.1. See LICENSE.
 # Commercial use requires a separate licence from the Licensor.
 
-from fastapi import FastAPI, HTTPException, Depends, Security
+from fastapi import FastAPI, HTTPException, Depends, Security, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHeader
 from pydantic import BaseModel, Field, field_validator
 import sqlite3
@@ -14,11 +14,15 @@ import os
 import hmac
 import secrets
 import uuid
+import base64
+import time
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.exceptions import InvalidSignature
 from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version=VERSION)
 security = HTTPBearer()
 
@@ -62,6 +66,20 @@ def generate_agent_secret() -> str:
     return secrets.token_urlsafe(32)
 
 
+def pop_thumbprint(public_key_b64: str) -> str:
+    """SHA-256 thumbprint of an agent's Ed25519 public key (raw 32 bytes, b64)."""
+    raw = base64.b64decode(public_key_b64, validate=True)
+    if len(raw) != 32:
+        raise ValueError("Ed25519 public key must be 32 raw bytes, base64-encoded.")
+    return hashlib.sha256(raw).hexdigest()
+
+
+# Seen proof nonces: (agent_id, nonce) -> expiry epoch. Prevents replaying
+# the same signed proof inside its freshness window.
+_seen_pop_nonces: dict = {}
+POP_MAX_SKEW_SECONDS = 60
+
+
 # Compared against when an agent does not exist or has no secret yet, so
 # minting failures take a similar code path either way.
 _DUMMY_SECRET_HASH = hash_agent_secret("scopr-dummy-secret-for-timing-parity")
@@ -91,7 +109,8 @@ def init_db():
                 owner_id TEXT NOT NULL,
                 status TEXT NOT NULL CHECK(status IN ('active', 'revoked')),
                 token_version INTEGER NOT NULL DEFAULT 1,
-                client_secret_hash TEXT
+                client_secret_hash TEXT,
+                pop_public_key TEXT
             )
         """)
         conn.execute("""
@@ -117,6 +136,7 @@ def init_db():
         """)
         # Migrate databases created by earlier versions in place.
         _ensure_column(conn, "agents", "client_secret_hash", "TEXT")
+        _ensure_column(conn, "agents", "pop_public_key", "TEXT")
         _ensure_column(conn, "audit_logs", "event_id", "TEXT")
         _ensure_column(conn, "audit_logs", "outcome", "TEXT NOT NULL DEFAULT 'success'")
         _ensure_column(conn, "audit_logs", "scope", "TEXT")
@@ -182,6 +202,7 @@ class AgentCreate(BaseModel):
     agent_id: str = Field(..., min_length=1)
     owner_id: str = Field(..., min_length=1)
     scopes: list[str] = Field(default_factory=list)
+    pop_public_key: str | None = None
 
     @field_validator("agent_id", "owner_id")
     @classmethod
@@ -232,7 +253,7 @@ def get_agent(agent_id: str, admin_key: str = Depends(verify_admin)):
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT agent_id, owner_id, status, token_version FROM agents"
+            "SELECT agent_id, owner_id, status, token_version, pop_public_key FROM agents"
             " WHERE agent_id = ?", (agent_id,))
         agent = cursor.fetchone()
         if not agent:
@@ -247,6 +268,7 @@ def get_agent(agent_id: str, admin_key: str = Depends(verify_admin)):
         "status": agent["status"],
         "token_version": agent["token_version"],
         "scopes": scopes,
+        "pop_required": bool(agent["pop_public_key"]),
     }
 
 
@@ -257,6 +279,11 @@ def create_agent(agent: AgentCreate, admin_key: str = Depends(verify_admin)):
     Returns the agent's client secret exactly once. Only its hash is stored,
     so it cannot be recovered later — rotate it if it is lost or leaked.
     """
+    if agent.pop_public_key:
+        try:
+            pop_thumbprint(agent.pop_public_key)
+        except Exception:
+            raise HTTPException(status_code=400, detail="pop_public_key must be a base64 Ed25519 public key (32 raw bytes).")
     client_secret = generate_agent_secret()
     with get_db() as conn:
         cursor = conn.cursor()
@@ -265,9 +292,9 @@ def create_agent(agent: AgentCreate, admin_key: str = Depends(verify_admin)):
             raise HTTPException(status_code=409, detail=f"Agent '{agent.agent_id}' already exists.")
 
         cursor.execute(
-            "INSERT INTO agents (agent_id, owner_id, status, token_version, client_secret_hash)"
-            " VALUES (?, ?, 'active', 1, ?)",
-            (agent.agent_id, agent.owner_id, hash_agent_secret(client_secret)),
+            "INSERT INTO agents (agent_id, owner_id, status, token_version, client_secret_hash, pop_public_key)"
+            " VALUES (?, ?, 'active', 1, ?, ?)",
+            (agent.agent_id, agent.owner_id, hash_agent_secret(client_secret), agent.pop_public_key),
         )
         cursor.executemany(
             "INSERT INTO agent_scopes (agent_id, scope) VALUES (?, ?)",
@@ -287,6 +314,7 @@ def create_agent(agent: AgentCreate, admin_key: str = Depends(verify_admin)):
         "owner_id": agent.owner_id,
         "agent_status": "active",
         "scopes": agent.scopes,
+        "pop_required": bool(agent.pop_public_key),
         "client_secret": client_secret,
         "client_secret_note": "Store this now — it is shown once and only its hash is kept.",
     }
@@ -311,6 +339,38 @@ def grant_scope(agent_id: str, grant: ScopeGrant, admin_key: str = Depends(verif
     if added:
         log_audit_event(agent_id, "scope_granted", f"Granted scope: {grant.scope}", scope=grant.scope)
     return {"status": "success", "agent_id": agent_id, "scope": grant.scope, "added": added}
+
+
+class PopKeyRegister(BaseModel):
+    public_key: str = Field(..., min_length=1)
+
+
+@app.post("/agents/{agent_id}/pop-key")
+def register_pop_key(agent_id: str, body: PopKeyRegister, admin_key: str = Depends(verify_admin)):
+    """Register/rotate an agent's proof-of-possession public key (admin only).
+
+    From then on, tokens for this agent are bound to the key (cnf claim) and
+    every verification must carry a fresh Ed25519 signature from the matching
+    private key — a stolen token alone is useless. Registration increments
+    token_version so previously minted bearer tokens stop working.
+    """
+    try:
+        thumbprint = pop_thumbprint(body.public_key)
+    except Exception:
+        raise HTTPException(status_code=400, detail="public_key must be a base64 Ed25519 public key (32 raw bytes).")
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT agent_id FROM agents WHERE agent_id = ?", (agent_id,))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        cursor.execute(
+            "UPDATE agents SET pop_public_key = ?, token_version = token_version + 1 WHERE agent_id = ?",
+            (body.public_key, agent_id),
+        )
+        conn.commit()
+    log_audit_event(agent_id, "pop_key_registered", "Proof-of-possession key registered. Token version incremented.",
+                    details={"pop_thumbprint": thumbprint})
+    return {"status": "success", "agent_id": agent_id, "pop_required": True, "pop_thumbprint": thumbprint}
 
 
 @app.post("/agents/{agent_id}/rotate-secret")
@@ -385,7 +445,7 @@ def generate_agent_token(
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT owner_id, status, token_version, client_secret_hash FROM agents WHERE agent_id = ?",
+            "SELECT owner_id, status, token_version, client_secret_hash, pop_public_key FROM agents WHERE agent_id = ?",
             (agent_id,),
         )
         agent = cursor.fetchone()
@@ -430,6 +490,8 @@ def generate_agent_token(
         "jti": str(uuid.uuid4()),
         "token_version": agent["token_version"],
     }
+    if agent["pop_public_key"]:
+        payload["cnf"] = {"jkt": pop_thumbprint(agent["pop_public_key"]), "pop_required": True}
 
     token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
     log_audit_event(
@@ -438,7 +500,7 @@ def generate_agent_token(
         details={"jti": payload["jti"], "expires_in_minutes": expires_in_minutes},
     )
 
-    return {"access_token": token, "token_type": "bearer", "expires_in": expires_in_minutes * 60}
+    return {"access_token": token, "token_type": "bearer", "expires_in": expires_in_minutes * 60, "pop_required": bool(agent["pop_public_key"])}
 
 
 @app.post("/agents/{agent_id}/revoke")
@@ -459,7 +521,7 @@ def revoke_agent(agent_id: str, admin_key: str = Depends(verify_admin)):
     return {"status": "success", "agent_id": agent_id, "message": "Agent permissions revoked immediately."}
 
 
-def verify_active_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
+def verify_active_token(request: Request, credentials: HTTPAuthorizationCredentials = Depends(security)):
     token = credentials.credentials
     try:
         payload = jwt.decode(
@@ -476,7 +538,7 @@ def verify_active_token(credentials: HTTPAuthorizationCredentials = Depends(secu
 
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT status, token_version FROM agents WHERE agent_id = ?", (agent_id,))
+            cursor.execute("SELECT status, token_version, pop_public_key FROM agents WHERE agent_id = ?", (agent_id,))
             agent = cursor.fetchone()
 
             if not agent or agent["status"] != "active":
@@ -495,7 +557,55 @@ def verify_active_token(credentials: HTTPAuthorizationCredentials = Depends(secu
                 )
                 raise HTTPException(status_code=401, detail="Scopr Guard: Token version obsolete.")
 
+        # Proof-of-possession: if the agent has a registered key, the token
+        # alone is not enough. Require a fresh Ed25519 signature over
+        # METHOD\nPATH\nJTI\nTIMESTAMP\nNONCE from the private key.
+        if agent["pop_public_key"]:
+            cnf = payload.get("cnf") or {}
+            if cnf.get("jkt") != pop_thumbprint(agent["pop_public_key"]):
+                log_audit_event(agent_id, "token_rejected", "Token not bound to agent PoP key.",
+                                outcome="denied", scope=payload.get("scope"),
+                                details={"reason": "pop_binding_mismatch", "jti": payload.get("jti")})
+                raise HTTPException(status_code=401, detail="Scopr Guard: Token not bound to proof-of-possession key.")
+            sig_b64 = request.headers.get("x-scopr-pop")
+            ts_raw = request.headers.get("x-scopr-pop-timestamp")
+            nonce = request.headers.get("x-scopr-pop-nonce")
+            if not sig_b64 or not ts_raw or not nonce:
+                log_audit_event(agent_id, "token_rejected", "Missing proof-of-possession signature.",
+                                outcome="denied", scope=payload.get("scope"),
+                                details={"reason": "pop_missing", "jti": payload.get("jti")})
+                raise HTTPException(status_code=401, detail="Scopr Guard: Proof-of-possession signature required.")
+            try:
+                ts = int(ts_raw)
+            except ValueError:
+                raise HTTPException(status_code=401, detail="Scopr Guard: Invalid proof-of-possession timestamp.")
+            now_epoch = int(time.time())
+            if abs(now_epoch - ts) > POP_MAX_SKEW_SECONDS:
+                log_audit_event(agent_id, "token_rejected", "Stale proof-of-possession signature.",
+                                outcome="denied", scope=payload.get("scope"),
+                                details={"reason": "pop_stale", "jti": payload.get("jti")})
+                raise HTTPException(status_code=401, detail="Scopr Guard: Proof-of-possession signature stale.")
+            for key in [k for k, exp in _seen_pop_nonces.items() if exp < now_epoch]:
+                del _seen_pop_nonces[key]
+            if (agent_id, nonce) in _seen_pop_nonces:
+                log_audit_event(agent_id, "token_rejected", "Replayed proof-of-possession nonce.",
+                                outcome="denied", scope=payload.get("scope"),
+                                details={"reason": "pop_replay", "jti": payload.get("jti")})
+                raise HTTPException(status_code=401, detail="Scopr Guard: Proof-of-possession replay detected.")
+            message = f"{request.method}\n{request.url.path}\n{payload['jti']}\n{ts}\n{nonce}".encode()
+            try:
+                Ed25519PublicKey.from_public_bytes(base64.b64decode(agent["pop_public_key"])).verify(
+                    base64.b64decode(sig_b64, validate=True), message)
+            except (InvalidSignature, Exception):
+                log_audit_event(agent_id, "token_rejected", "Invalid proof-of-possession signature.",
+                                outcome="denied", scope=payload.get("scope"),
+                                details={"reason": "pop_invalid", "jti": payload.get("jti")})
+                raise HTTPException(status_code=401, detail="Scopr Guard: Invalid proof-of-possession signature.")
+            _seen_pop_nonces[(agent_id, nonce)] = now_epoch + POP_MAX_SKEW_SECONDS
+
         return payload
+    except HTTPException:
+        raise
     except jwt.ExpiredSignatureError:
         log_audit_event(
             "unknown", "token_rejected", "Expired token presented.",
@@ -517,6 +627,7 @@ def verify_agent_token(payload: dict = Depends(verify_active_token)):
         "agent_id": payload["sub"],
         "granted_scope": payload["scope"],
         "token_version": payload["token_version"],
+        "pop_verified": bool((payload.get("cnf") or {}).get("pop_required")),
     }
 
 

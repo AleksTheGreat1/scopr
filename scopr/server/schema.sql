@@ -1,4 +1,4 @@
--- Scopr database schema (v0.3.0)
+-- Scopr database schema (v0.3.2)
 -- This mirrors init_db() in scopr/server/main.py, which creates these
 -- tables automatically on startup and migrates older databases in place.
 -- This file is kept for reference and for manual database setup.
@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS agents (
     owner_id TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('active', 'revoked')),
     token_version INTEGER NOT NULL DEFAULT 1,
-    client_secret_hash TEXT
+    client_secret_hash TEXT,
+    pop_public_key TEXT
 );
 
 -- The specific, restricted actions an agent is allowed to take.

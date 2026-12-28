@@ -44,7 +44,8 @@ def setup_isolated_db():
                 owner_id TEXT NOT NULL,
                 status TEXT NOT NULL,
                 token_version INTEGER NOT NULL DEFAULT 1,
-                client_secret_hash TEXT
+                client_secret_hash TEXT,
+                pop_public_key TEXT
             )
         """)
         cursor.execute("""
