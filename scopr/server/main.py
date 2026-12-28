@@ -22,7 +22,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version=VERSION)
 security = HTTPBearer()
 
@@ -142,6 +142,21 @@ def init_db():
                 intent TEXT NOT NULL,
                 mode TEXT NOT NULL CHECK(mode IN ('read', 'write', 'exclusive')),
                 status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'released', 'expired')),
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_contracts (
+                contract_id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                intent TEXT NOT NULL,
+                scopes TEXT NOT NULL,
+                limits TEXT NOT NULL DEFAULT '{}',
+                max_actions INTEGER NOT NULL,
+                actions_used INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'completed', 'revoked')),
+                contract_hash TEXT NOT NULL,
                 created_at REAL NOT NULL,
                 expires_at REAL NOT NULL
             )
@@ -439,6 +454,7 @@ def generate_agent_token(
     agent_id: str,
     requested_scope: str,
     expires_in_minutes: int = 15,
+    contract_id: str | None = None,
     agent_secret: str = Security(agent_secret_header),
 ):
     """Mint a scoped token. Requires the agent's own secret (X-Agent-Secret).
@@ -490,6 +506,21 @@ def generate_agent_token(
             )
             raise HTTPException(status_code=403, detail=f"Scope '{requested_scope}' not authorized.")
 
+    contract = None
+    if contract_id:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM task_contracts WHERE contract_id = ?", (contract_id,))
+            row = cursor.fetchone()
+            contract = dict(row) if row else None
+        if (not contract or contract["agent_id"] != agent_id or contract["status"] != "active"
+                or contract["expires_at"] <= time.time()
+                or requested_scope not in json.loads(contract["scopes"])):
+            log_audit_event(agent_id, "token_denied", "Task contract does not cover this request.",
+                            outcome="denied", scope=requested_scope,
+                            details={"reason": "contract_not_covering", "contract_id": contract_id})
+            raise HTTPException(status_code=403, detail="Task contract does not cover this agent/scope or has expired.")
+
     now = datetime.datetime.now(datetime.timezone.utc)
     payload = {
         "sub": agent_id,
@@ -502,6 +533,9 @@ def generate_agent_token(
         "jti": str(uuid.uuid4()),
         "token_version": agent["token_version"],
     }
+    if contract:
+        payload["contract_id"] = contract["contract_id"]
+        payload["contract_hash"] = contract["contract_hash"]
     if agent["pop_public_key"]:
         payload["cnf"] = {"jkt": pop_thumbprint(agent["pop_public_key"]), "pop_required": True}
 
@@ -513,6 +547,84 @@ def generate_agent_token(
     )
 
     return {"access_token": token, "token_type": "bearer", "expires_in": expires_in_minutes * 60, "pop_required": bool(agent["pop_public_key"])}
+
+
+class ContractCreate(BaseModel):
+    agent_id: str = Field(..., min_length=1)
+    intent: str = Field(..., min_length=1)
+    scopes: list[str] = Field(..., min_length=1)
+    limits: dict = Field(default_factory=dict)
+    max_actions: int = Field(default=100)
+    ttl_seconds: int = Field(default=86400)
+
+
+@app.post("/contracts", status_code=201)
+def create_contract(contract: ContractCreate, admin_key: str = Depends(verify_admin)):
+    """Agent Referee step 2: an approved job becomes a task contract.
+
+    The contract binds intent + scopes + limits + action budget + expiry;
+    its hash is embedded in every token minted under it, so authority is
+    job-bound, not agent-bound forever.
+    """
+    if contract.max_actions < 1 or contract.ttl_seconds < 60:
+        raise HTTPException(status_code=400, detail="max_actions >= 1 and ttl_seconds >= 60 required.")
+    now = time.time()
+    contract_id = str(uuid.uuid4())
+    canonical = json.dumps({
+        "agent_id": contract.agent_id, "intent": contract.intent,
+        "scopes": sorted(contract.scopes), "limits": contract.limits,
+        "max_actions": contract.max_actions, "expires_at": now + contract.ttl_seconds,
+    }, sort_keys=True)
+    contract_hash = hashlib.sha256(canonical.encode()).hexdigest()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT agent_id FROM agents WHERE agent_id = ?", (contract.agent_id,))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        cursor.execute(
+            "INSERT INTO task_contracts (contract_id, agent_id, intent, scopes, limits, max_actions,"
+            " actions_used, status, contract_hash, created_at, expires_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?)",
+            (contract_id, contract.agent_id, contract.intent, json.dumps(contract.scopes),
+             json.dumps(contract.limits), contract.max_actions, contract_hash, now, now + contract.ttl_seconds))
+        conn.commit()
+    log_audit_event(contract.agent_id, "contract_created",
+                    f"Task contract created: {contract.intent}",
+                    details={"contract_id": contract_id, "contract_hash": contract_hash,
+                             "max_actions": contract.max_actions})
+    return {"status": "active", "contract_id": contract_id, "contract_hash": contract_hash,
+            "agent_id": contract.agent_id, "intent": contract.intent,
+            "scopes": contract.scopes, "limits": contract.limits,
+            "max_actions": contract.max_actions, "expires_at": now + contract.ttl_seconds}
+
+
+@app.get("/contracts/{contract_id}")
+def get_contract(contract_id: str, admin_key: str = Depends(verify_admin)):
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM task_contracts WHERE contract_id = ?", (contract_id,))
+        row = cursor.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Contract not found.")
+    result = dict(row)
+    result["scopes"] = json.loads(result["scopes"])
+    result["limits"] = json.loads(result["limits"])
+    return result
+
+
+@app.post("/contracts/{contract_id}/revoke")
+def revoke_contract(contract_id: str, admin_key: str = Depends(verify_admin)):
+    """Kill one job without revoking the whole agent."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE task_contracts SET status='revoked' WHERE contract_id = ?", (contract_id,))
+        conn.commit()
+        found = cursor.rowcount > 0
+    if not found:
+        raise HTTPException(status_code=404, detail="Contract not found.")
+    log_audit_event("admin", "contract_revoked", f"Contract {contract_id} revoked.",
+                    details={"contract_id": contract_id})
+    return {"status": "revoked", "contract_id": contract_id}
 
 
 class ClaimCreate(BaseModel):
@@ -736,6 +848,34 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
                                 details={"reason": "pop_invalid", "jti": payload.get("jti")})
                 raise HTTPException(status_code=401, detail="Scopr Guard: Invalid proof-of-possession signature.")
             _seen_pop_nonces[(agent_id, nonce)] = now_epoch + POP_MAX_SKEW_SECONDS
+
+        # Task contract: token is bound to one approved job with an action
+        # budget. Each verified use spends one action; exhausted/expired/
+        # revoked contracts stop the agent even if the token is unexpired.
+        if payload.get("contract_id"):
+            with get_db() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT * FROM task_contracts WHERE contract_id = ?",
+                               (payload["contract_id"],))
+                row = cursor.fetchone()
+                contract = dict(row) if row else None
+                if (not contract or contract["status"] != "active"
+                        or contract["expires_at"] <= time.time()
+                        or contract["contract_hash"] != payload.get("contract_hash")):
+                    log_audit_event(agent_id, "token_rejected", "Task contract inactive or mismatched.",
+                                    outcome="denied", scope=payload.get("scope"),
+                                    details={"reason": "contract_inactive",
+                                             "contract_id": payload["contract_id"]})
+                    raise HTTPException(status_code=401, detail="Scopr Guard: Task contract inactive.")
+                if contract["actions_used"] >= contract["max_actions"]:
+                    log_audit_event(agent_id, "token_rejected", "Task contract action budget exhausted.",
+                                    outcome="denied", scope=payload.get("scope"),
+                                    details={"reason": "contract_budget_exhausted",
+                                             "contract_id": payload["contract_id"]})
+                    raise HTTPException(status_code=401, detail="Scopr Guard: Task contract budget exhausted.")
+                cursor.execute("UPDATE task_contracts SET actions_used = actions_used + 1 WHERE contract_id = ?",
+                               (payload["contract_id"],))
+                conn.commit()
 
         return payload
     except HTTPException:

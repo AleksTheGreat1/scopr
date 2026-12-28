@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.4 — 2026-12-29
+
+Agent Referee step 2: task contracts.
+
+- `POST /contracts` (admin): approved job = intent + scopes + limits +
+  action budget + expiry; SHA-256 contract hash embedded in tokens.
+- Minting under a contract denies scopes outside it; each verified use
+  spends one action; exhausted/expired/revoked contract stops the agent
+  even with an unexpired token.
+- `POST /contracts/{id}/revoke` kills one job, not the whole agent.
+- SDK: `create_contract()`, `get_token(..., contract_id=...)`.
+- 37 tests passing.
+
 ## v0.3.3 — 2026-12-29
 
 Agent Referee step 1: resource claims + conflict detection.

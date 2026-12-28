@@ -64,7 +64,7 @@ class ScoprClient:
         except Exception:
             return response.text
 
-    def get_token(self, agent_id: str, scope: str, expires_in_minutes: int = 15) -> str:
+    def get_token(self, agent_id: str, scope: str, expires_in_minutes: int = 15, contract_id: str | None = None) -> str:
         if not self.agent_secret:
             raise PermissionError(
                 "Scopr Auth Failed: no agent_secret configured. Provision the agent "
@@ -76,6 +76,7 @@ class ScoprClient:
                 "agent_id": agent_id,
                 "requested_scope": scope,
                 "expires_in_minutes": expires_in_minutes,
+                **({"contract_id": contract_id} if contract_id else {}),
             },
             headers={"X-Agent-Secret": self.agent_secret},
             timeout=self.timeout,
@@ -205,6 +206,20 @@ class ScoprClient:
         )
         if response.status_code != 200:
             raise RuntimeError(f"Scopr claim release failed: {self._detail(response)}")
+        return response.json()
+
+    def create_contract(self, admin_key: str, agent_id: str, intent: str,
+                        scopes: list, limits: dict | None = None,
+                        max_actions: int = 100, ttl_seconds: int = 86400) -> dict:
+        """Admin: approve a job as a task contract the agent works under."""
+        response = self.session.post(
+            f"{self.base_url}/contracts",
+            json={"agent_id": agent_id, "intent": intent, "scopes": scopes,
+                  "limits": limits or {}, "max_actions": max_actions,
+                  "ttl_seconds": ttl_seconds},
+            headers={"X-Admin-Key": admin_key}, timeout=self.timeout)
+        if response.status_code != 201:
+            raise RuntimeError(f"Scopr contract failed: {self._detail(response)}")
         return response.json()
 
     # --- Admin helpers (admin key passed explicitly, never stored) ---
