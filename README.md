@@ -2,7 +2,13 @@
 
 [![tests](https://github.com/markovskisystems/scopr/actions/workflows/tests.yml/badge.svg)](https://github.com/markovskisystems/scopr/actions/workflows/tests.yml)
 
-> **Scoped authorization and runtime permission guard for autonomous AI agents.**
+> **The authority & claims layer of the Agent Referee** ([Markovski Systems](https://github.com/markovskisystems)) — scoped authorization, resource claims, and runtime permission guard for autonomous AI agents.
+
+Agents sharing real systems fight over resources, hold broader credentials
+than their task needs, and claim work is done when it silently failed. Scopr
+is the referee's rulebook: agents claim resources with a declared intent
+(conflicting claim → stop-and-ask verdict), and every action needs a scoped,
+short-lived, proof-of-possession token.
 
 When you give an AI agent access to your system tools — GitHub, a database, a server — handing it a permanent API key is a serious security risk. Scopr acts as an intermediary authorization layer: it issues time-boxed, scope-limited JWTs to agents and forces them to re-authenticate before executing sensitive actions, giving you an instant kill-switch if an agent goes rogue.
 
