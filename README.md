@@ -1,5 +1,7 @@
 # Scopr 🎯
 
+[![tests](https://github.com/markovskisystems/scopr/actions/workflows/tests.yml/badge.svg)](https://github.com/markovskisystems/scopr/actions/workflows/tests.yml)
+
 > **Scoped authorization and runtime permission guard for autonomous AI agents.**
 
 When you give an AI agent access to your system tools — GitHub, a database, a server — handing it a permanent API key is a serious security risk. Scopr acts as an intermediary authorization layer: it issues time-boxed, scope-limited JWTs to agents and forces them to re-authenticate before executing sensitive actions, giving you an instant kill-switch if an agent goes rogue.
