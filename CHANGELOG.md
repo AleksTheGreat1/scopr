@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.1 — 2026-12-28
+
+Small operability update, preparing for the CyberGuard closed loop.
+
+- `GET /health` liveness probe returning service name and version.
+- `GET /agents/{agent_id}` (admin only): agent status, token version, and
+  granted scopes, so operators and companion tooling can check whether an
+  agent is active or revoked without touching the database. Never returns
+  secret material.
+- SDK helpers: `health()` and `get_agent_status(admin_key, agent_id)`.
+
 ## v0.3.0 — 2026-12-28
 
 ### Security

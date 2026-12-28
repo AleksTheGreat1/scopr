@@ -14,7 +14,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version="0.3.0")
+VERSION = "0.3.1"
+app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version=VERSION)
 security = HTTPBearer()
 
 JWT_SECRET = os.getenv("SCOPR_JWT_SECRET")
@@ -209,6 +210,40 @@ class ScopeGrant(BaseModel):
         if not scope or any(char.isspace() for char in scope):
             raise ValueError("scope must be non-empty and contain no spaces")
         return scope
+
+
+@app.get("/health")
+def health():
+    """Liveness probe for operators and companion tools (e.g. CyberGuard)."""
+    return {"status": "ok", "service": "scopr", "version": VERSION}
+
+
+@app.get("/agents/{agent_id}")
+def get_agent(agent_id: str, admin_key: str = Depends(verify_admin)):
+    """Agent status and granted scopes (admin only).
+
+    Lets operators and companion tooling check whether an agent is active
+    or revoked without touching the database. Never returns secret material.
+    """
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT agent_id, owner_id, status, token_version FROM agents"
+            " WHERE agent_id = ?", (agent_id,))
+        agent = cursor.fetchone()
+        if not agent:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        cursor.execute(
+            "SELECT scope FROM agent_scopes WHERE agent_id = ? ORDER BY scope",
+            (agent_id,))
+        scopes = [row["scope"] for row in cursor.fetchall()]
+    return {
+        "agent_id": agent["agent_id"],
+        "owner_id": agent["owner_id"],
+        "status": agent["status"],
+        "token_version": agent["token_version"],
+        "scopes": scopes,
+    }
 
 
 @app.post("/agents", status_code=201)

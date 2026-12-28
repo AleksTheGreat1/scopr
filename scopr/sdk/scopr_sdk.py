@@ -131,6 +131,23 @@ class ScoprClient:
 
     # --- Admin helpers (admin key passed explicitly, never stored) ---
 
+    def health(self) -> dict:
+        """Server liveness and version."""
+        response = self.session.get(f"{self.base_url}/health",
+                                    timeout=self.timeout)
+        response.raise_for_status()
+        return response.json()
+
+    def get_agent_status(self, admin_key: str, agent_id: str) -> dict:
+        """Admin: agent status and granted scopes (no secret material)."""
+        response = self.session.get(
+            f"{self.base_url}/agents/{agent_id}",
+            headers={"X-Admin-Key": admin_key}, timeout=self.timeout)
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Failed to fetch agent status: {self._detail(response)}")
+        return response.json()
+
     def provision_agent(self, admin_key: str, agent_id: str, owner_id: str, scopes=None) -> dict:
         """Provision an agent. The response contains its client_secret, shown once."""
         response = self.session.post(

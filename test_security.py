@@ -413,3 +413,31 @@ def test_structured_json_audit_events(capsys):
 def teardown_module(module):
     os.close(temp_db_fd)
     os.remove(temp_db_path)
+
+# --- v0.3.1 OPERABILITY ---
+
+def test_health_endpoint():
+    response = client.get("/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["service"] == "scopr"
+    assert body["version"] == main.VERSION
+
+def test_get_agent_status_admin_only():
+    response = client.get("/agents/agent_A", headers=ADMIN_HEADERS)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["agent_id"] == "agent_A"
+    assert body["status"] == "active"
+    assert body["scopes"] == ["github:repo:write"]
+    assert "client_secret" not in body
+    assert "client_secret_hash" not in body
+    # No admin key / wrong admin key must not leak status.
+    assert client.get("/agents/agent_A").status_code in (401, 403)
+    assert client.get("/agents/agent_A",
+                      headers={"X-Admin-Key": "wrong"}).status_code == 403
+
+def test_get_unknown_agent_404():
+    response = client.get("/agents/nope", headers=ADMIN_HEADERS)
+    assert response.status_code == 404

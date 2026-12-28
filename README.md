@@ -4,7 +4,7 @@
 
 When you give an AI agent access to your system tools — GitHub, a database, a server — handing it a permanent API key is a serious security risk. Scopr acts as an intermediary authorization layer: it issues time-boxed, scope-limited JWTs to agents and forces them to re-authenticate before executing sensitive actions, giving you an instant kill-switch if an agent goes rogue.
 
-> **Status: v0.3.0 — Active development.** Per-agent credentials, scoped token minting, token versioning, instant revocation, and structured JSON audit logging are implemented and covered by tests, but Scopr has not yet had independent security review. See "Security Limitations & Known Assumptions" below before using this with anything sensitive.
+> **Status: v0.3.1 — Active development.** Per-agent credentials, scoped token minting, token versioning, instant revocation, and structured JSON audit logging are implemented and covered by tests, but Scopr has not yet had independent security review. See "Security Limitations & Known Assumptions" below before using this with anything sensitive.
 
 ---
 
@@ -226,7 +226,7 @@ pytest test_security.py -v
 
 ---
 
-## Security Limitations & Known Assumptions (v0.3.0)
+## Security Limitations & Known Assumptions (v0.3.1)
 
 While Scopr hardens agent execution with per-agent credentials, time-boxed verified JWTs, and instant revocation, the following architectural assumptions remain unaddressed in the current version:
 
