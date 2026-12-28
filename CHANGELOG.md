@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.5 — 2026-12-29
+
+Agent Referee step 3: done-claim verification.
+
+- `POST /contracts/{id}/done-claim`: agent claims done; referee runs
+  admin-registered probes (file_exists, file_contains, http_status)
+  against reality and stamps VERIFIED / PARTIAL / FALSE.
+- Agent cannot choose its own exam: checks live in contract limits,
+  set by admin at creation. Probe failure never counts as a pass.
+- VERIFIED completes the contract; false claims audit-logged.
+- SDK: `claim_done()`. 38 tests passing.
+
 ## v0.3.4 — 2026-12-29
 
 Agent Referee step 2: task contracts.

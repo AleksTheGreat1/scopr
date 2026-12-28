@@ -222,6 +222,16 @@ class ScoprClient:
             raise RuntimeError(f"Scopr contract failed: {self._detail(response)}")
         return response.json()
 
+    def claim_done(self, agent_id: str, contract_id: str) -> dict:
+        """Claim the contract job is done; referee verifies against reality."""
+        response = self.session.post(
+            f"{self.base_url}/contracts/{contract_id}/done-claim",
+            params={"agent_id": agent_id},
+            headers={"X-Agent-Secret": self.agent_secret}, timeout=self.timeout)
+        if response.status_code != 200:
+            raise RuntimeError(f"Scopr done-claim failed: {self._detail(response)}")
+        return response.json()
+
     # --- Admin helpers (admin key passed explicitly, never stored) ---
 
     def health(self) -> dict:

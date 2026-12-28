@@ -13,6 +13,7 @@ import json
 import os
 import hmac
 import secrets
+import urllib.request
 import uuid
 import base64
 import time
@@ -22,7 +23,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version=VERSION)
 security = HTTPBearer()
 
@@ -159,6 +160,16 @@ def init_db():
                 contract_hash TEXT NOT NULL,
                 created_at REAL NOT NULL,
                 expires_at REAL NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS verdicts (
+                verdict_id TEXT PRIMARY KEY,
+                contract_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                verdict TEXT NOT NULL CHECK(verdict IN ('VERIFIED', 'FALSE', 'PARTIAL')),
+                checks TEXT NOT NULL,
+                created_at REAL NOT NULL
             )
         """)
         # Migrate databases created by earlier versions in place.
@@ -625,6 +636,84 @@ def revoke_contract(contract_id: str, admin_key: str = Depends(verify_admin)):
     log_audit_event("admin", "contract_revoked", f"Contract {contract_id} revoked.",
                     details={"contract_id": contract_id})
     return {"status": "revoked", "contract_id": contract_id}
+
+
+def _run_verification_check(check: dict) -> dict:
+    """Referee probe: independently read reality, never trust the agent.
+
+    Checks are registered by the admin in the contract limits at creation
+    time, so the agent cannot choose its own exam.
+    """
+    kind = check.get("type")
+    try:
+        if kind == "file_exists":
+            ok = os.path.exists(check["path"])
+            return {**check, "passed": ok, "observed": "exists" if ok else "missing"}
+        if kind == "file_contains":
+            with open(check["path"], encoding="utf-8", errors="replace") as fh:
+                ok = check["contains"] in fh.read()
+            return {**check, "passed": ok,
+                    "observed": "contains expected text" if ok else "expected text not found"}
+        if kind == "http_status":
+            req = urllib.request.Request(check["url"], method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    status = resp.status
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+            return {**check, "passed": status == check.get("equals", 200),
+                    "observed": f"HTTP {status}"}
+        return {**check, "passed": False, "observed": f"unknown check type: {kind}"}
+    except Exception as exc:  # probe failure = not verified, never a pass
+        return {**check, "passed": False, "observed": f"probe error: {type(exc).__name__}"}
+
+
+@app.post("/contracts/{contract_id}/done-claim")
+def done_claim(contract_id: str, agent_id: str,
+               agent_secret: str = Security(agent_secret_header)):
+    """Agent Referee step 3: agent claims "done"; referee verifies reality.
+
+    Runs the admin-registered probes from the contract limits and stamps
+    VERIFIED / PARTIAL / FALSE. A false claim is audit-logged for
+    CyberGuard. The agent's word alone never completes a contract.
+    """
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT client_secret_hash FROM agents WHERE agent_id = ?", (agent_id,))
+        agent = cursor.fetchone()
+        stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
+        if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
+            raise HTTPException(status_code=403, detail="Invalid agent credentials.")
+        cursor.execute("SELECT * FROM task_contracts WHERE contract_id = ?", (contract_id,))
+        row = cursor.fetchone()
+        contract = dict(row) if row else None
+    if not contract or contract["agent_id"] != agent_id:
+        raise HTTPException(status_code=404, detail="Contract not found for this agent.")
+    checks_spec = json.loads(contract["limits"]).get("verification", [])
+    if not checks_spec:
+        raise HTTPException(status_code=400,
+                            detail="No verification checks registered on this contract; done cannot be verified.")
+    results = [_run_verification_check(c) for c in checks_spec]
+    passed = sum(1 for r in results if r["passed"])
+    verdict = "VERIFIED" if passed == len(results) else ("FALSE" if passed == 0 else "PARTIAL")
+    verdict_id = str(uuid.uuid4())
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO verdicts (verdict_id, contract_id, agent_id, verdict, checks, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (verdict_id, contract_id, agent_id, verdict, json.dumps(results), time.time()))
+        if verdict == "VERIFIED":
+            cursor.execute("UPDATE task_contracts SET status='completed' WHERE contract_id = ?",
+                           (contract_id,))
+        conn.commit()
+    log_audit_event(agent_id, "done_claim_" + verdict.lower(),
+                    f"Done claim on contract {contract_id}: {verdict} ({passed}/{len(results)} checks passed).",
+                    outcome="allowed" if verdict == "VERIFIED" else "denied",
+                    details={"contract_id": contract_id, "verdict": verdict,
+                             "checks_passed": passed, "checks_total": len(results)})
+    return {"verdict": verdict, "verdict_id": verdict_id, "contract_id": contract_id,
+            "checks": results}
 
 
 class ClaimCreate(BaseModel):
