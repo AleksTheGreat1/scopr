@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aleksandar Markovski (Markovski Systems)
+# Licensed under the Business Source License 1.1. See LICENSE.
+# Commercial use requires a separate licence from the Licensor.
+
 from fastapi import FastAPI, HTTPException, Depends, Security
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHeader
 from pydantic import BaseModel, Field, field_validator

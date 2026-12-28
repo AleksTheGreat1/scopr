@@ -299,4 +299,4 @@ Instead of giving an autonomous system a permanent credential with broad permiss
 
 ## License
 
-This project is licensed under the **MIT License**.
+This project is licensed under the **Business Source License 1.1 (future versions; earlier MIT releases remain MIT)**.

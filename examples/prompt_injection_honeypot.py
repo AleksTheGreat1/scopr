@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Aleksandar Markovski (Markovski Systems)
+# Licensed under the Business Source License 1.1. See LICENSE.
+# Commercial use requires a separate licence from the Licensor.
+
 """Prompt-injection honeypot demo.
 
 A mock CRM agent is provisioned with read-only access (crm:read). While
