@@ -22,7 +22,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version=VERSION)
 security = HTTPBearer()
 
@@ -132,6 +132,18 @@ def init_db():
                 description TEXT NOT NULL,
                 details TEXT,
                 timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS resource_claims (
+                claim_id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                intent TEXT NOT NULL,
+                mode TEXT NOT NULL CHECK(mode IN ('read', 'write', 'exclusive')),
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'released', 'expired')),
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
             )
         """)
         # Migrate databases created by earlier versions in place.
@@ -501,6 +513,128 @@ def generate_agent_token(
     )
 
     return {"access_token": token, "token_type": "bearer", "expires_in": expires_in_minutes * 60, "pop_required": bool(agent["pop_public_key"])}
+
+
+class ClaimCreate(BaseModel):
+    agent_id: str = Field(..., min_length=1)
+    resource: str = Field(..., min_length=1)
+    intent: str = Field(..., min_length=1)
+    mode: str = Field(default="write")
+    ttl_seconds: int = Field(default=900)
+
+    @field_validator("mode")
+    @classmethod
+    def check_mode(cls, value: str) -> str:
+        if value not in ("read", "write", "exclusive"):
+            raise ValueError("mode must be read, write or exclusive")
+        return value
+
+
+def _claims_conflict(new_mode: str, existing_mode: str) -> bool:
+    """Referee rule: readers can share; writers and exclusive claims cannot
+    overlap with another agent's write/exclusive claim on the same resource."""
+    if new_mode == "read" and existing_mode == "read":
+        return False
+    if new_mode == "read" or existing_mode == "read":
+        return new_mode == "exclusive" or existing_mode == "exclusive"
+    return True
+
+
+@app.post("/claims", status_code=201)
+def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_header)):
+    """Agent Referee step 1: claim a resource with a declared intent.
+
+    If another agent already holds a conflicting claim, the referee returns
+    409 with a stop-and-ask verdict instead of letting agents fight over
+    the resource. Claims expire (TTL) so a crashed agent cannot hold a
+    resource forever.
+    """
+    if claim.ttl_seconds < 10 or claim.ttl_seconds > 86400:
+        raise HTTPException(status_code=400, detail="ttl_seconds must be between 10 and 86400.")
+    now = time.time()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT status, client_secret_hash FROM agents WHERE agent_id = ?", (claim.agent_id,))
+        agent = cursor.fetchone()
+        stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
+        if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
+            raise HTTPException(status_code=403, detail="Invalid agent credentials.")
+        if agent["status"] != "active":
+            raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
+        cursor.execute(
+            "UPDATE resource_claims SET status='expired' WHERE status='active' AND expires_at <= ?", (now,))
+        cursor.execute(
+            "SELECT claim_id, agent_id, intent, mode, expires_at FROM resource_claims"
+            " WHERE resource = ? AND status = 'active' AND agent_id != ?",
+            (claim.resource, claim.agent_id))
+        conflicts = [dict(r) for r in cursor.fetchall()
+                     if _claims_conflict(claim.mode, r["mode"])]
+        if conflicts:
+            conn.commit()
+            log_audit_event(
+                claim.agent_id, "claim_conflict",
+                f"Referee stopped conflicting claim on {claim.resource}.",
+                outcome="denied",
+                details={"resource": claim.resource, "intent": claim.intent,
+                         "mode": claim.mode,
+                         "conflicting_agents": [c["agent_id"] for c in conflicts],
+                         "verdict": "stop_and_ask"})
+            raise HTTPException(status_code=409, detail={
+                "verdict": "stop_and_ask",
+                "resource": claim.resource,
+                "message": "Another agent holds a conflicting claim. Stop and ask a human which job wins.",
+                "conflicts": conflicts,
+            })
+        claim_id = str(uuid.uuid4())
+        cursor.execute(
+            "INSERT INTO resource_claims (claim_id, agent_id, resource, intent, mode, status, created_at, expires_at)"
+            " VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+            (claim_id, claim.agent_id, claim.resource, claim.intent, claim.mode, now, now + claim.ttl_seconds))
+        conn.commit()
+    log_audit_event(claim.agent_id, "claim_granted",
+                    f"Claimed {claim.resource} ({claim.mode}): {claim.intent}",
+                    details={"resource": claim.resource, "mode": claim.mode, "claim_id": claim_id})
+    return {"status": "granted", "claim_id": claim_id, "agent_id": claim.agent_id,
+            "resource": claim.resource, "mode": claim.mode,
+            "expires_at": now + claim.ttl_seconds}
+
+
+@app.post("/claims/{claim_id}/release")
+def release_claim(claim_id: str, agent_id: str, agent_secret: str = Security(agent_secret_header)):
+    """Release a claim early (only the owning agent, with its own secret)."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT client_secret_hash FROM agents WHERE agent_id = ?", (agent_id,))
+        agent = cursor.fetchone()
+        stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
+        if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
+            raise HTTPException(status_code=403, detail="Invalid agent credentials.")
+        cursor.execute(
+            "UPDATE resource_claims SET status='released' WHERE claim_id = ? AND agent_id = ? AND status='active'",
+            (claim_id, agent_id))
+        released = cursor.rowcount > 0
+        conn.commit()
+    if released:
+        log_audit_event(agent_id, "claim_released", f"Released claim {claim_id}.",
+                        details={"claim_id": claim_id})
+    return {"status": "released" if released else "not_found_or_inactive", "claim_id": claim_id}
+
+
+@app.get("/claims")
+def list_claims(resource: str, admin_key: str = Depends(verify_admin)):
+    """Active claims on a resource (admin/referee view)."""
+    now = time.time()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE resource_claims SET status='expired' WHERE status='active' AND expires_at <= ?", (now,))
+        cursor.execute(
+            "SELECT claim_id, agent_id, resource, intent, mode, expires_at FROM resource_claims"
+            " WHERE resource = ? AND status = 'active' ORDER BY created_at", (resource,))
+        claims = [dict(r) for r in cursor.fetchall()]
+        conn.commit()
+    return {"resource": resource, "active_claims": claims}
 
 
 @app.post("/agents/{agent_id}/revoke")

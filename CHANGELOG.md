@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.3 — 2026-12-29
+
+Agent Referee step 1: resource claims + conflict detection.
+
+- `POST /claims`: an agent claims a resource with a declared intent
+  (read/write/exclusive, TTL expiry) using its own secret.
+- Conflicting claim by another agent → 409 `stop_and_ask` verdict
+  naming the holder, audit-logged as `claim_conflict` for CyberGuard.
+- Readers can share; exclusive blocks everyone; claims expire so a
+  crashed agent cannot hold a resource forever.
+- `POST /claims/{id}/release`, `GET /claims?resource=` (admin view).
+- SDK: `claim_resource()` / `release_claim()`.
+- 35 tests passing.
+
 ## v0.3.2 — 2026-12-29
 
 Proof-of-possession tokens: a stolen token alone is now useless.

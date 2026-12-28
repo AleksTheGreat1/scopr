@@ -172,6 +172,41 @@ class ScoprClient:
             return wrapper
         return decorator
 
+    # --- Agent Referee: resource claims ---
+
+    def claim_resource(self, agent_id: str, resource: str, intent: str,
+                       mode: str = "write", ttl_seconds: int = 900) -> dict:
+        """Claim a resource with a declared intent before acting on it.
+
+        Raises PermissionError with the referee's stop-and-ask verdict if
+        another agent holds a conflicting claim.
+        """
+        if not self.agent_secret:
+            raise PermissionError("Scopr Auth Failed: no agent_secret configured.")
+        response = self.session.post(
+            f"{self.base_url}/claims",
+            json={"agent_id": agent_id, "resource": resource, "intent": intent,
+                  "mode": mode, "ttl_seconds": ttl_seconds},
+            headers={"X-Agent-Secret": self.agent_secret},
+            timeout=self.timeout,
+        )
+        if response.status_code == 409:
+            raise PermissionError(f"Referee verdict stop_and_ask: {self._detail(response)}")
+        if response.status_code != 201:
+            raise PermissionError(f"Scopr claim failed: {self._detail(response)}")
+        return response.json()
+
+    def release_claim(self, agent_id: str, claim_id: str) -> dict:
+        response = self.session.post(
+            f"{self.base_url}/claims/{claim_id}/release",
+            params={"agent_id": agent_id},
+            headers={"X-Agent-Secret": self.agent_secret},
+            timeout=self.timeout,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Scopr claim release failed: {self._detail(response)}")
+        return response.json()
+
     # --- Admin helpers (admin key passed explicitly, never stored) ---
 
     def health(self) -> dict:
