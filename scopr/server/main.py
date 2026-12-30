@@ -17,6 +17,11 @@ import urllib.request
 import uuid
 import base64
 import time
+import re
+import unicodedata
+import urllib.parse
+import ipaddress
+import socket
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 from dotenv import load_dotenv
@@ -47,7 +52,8 @@ def verify_admin(api_key: str = Security(admin_key_header)):
     the individual agent's own secret, so compromising one agent process
     cannot mint tokens for any other agent.
     """
-    if not hmac.compare_digest(api_key, ADMIN_KEY):
+    if not hmac.compare_digest(api_key.encode("utf-8", "replace"),
+                               ADMIN_KEY.encode()):
         raise HTTPException(status_code=403, detail="Unauthorized: Invalid Admin Key")
     return api_key
 
@@ -106,6 +112,11 @@ def _ensure_column(conn, table: str, column: str, definition: str):
 
 
 def init_db():
+    # DB holds secret hashes + audit trail: owner-only permissions.
+    try:
+        os.chmod(DB_FILE, 0o600)
+    except OSError:
+        pass
     with get_db() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS agents (
@@ -244,10 +255,12 @@ def log_audit_event(
 
 
 class AgentCreate(BaseModel):
-    agent_id: str = Field(..., min_length=1)
-    owner_id: str = Field(..., min_length=1)
-    scopes: list[str] = Field(default_factory=list)
-    pop_public_key: str | None = None
+    agent_id: str = Field(..., min_length=1, max_length=128,
+                          pattern=r"^[A-Za-z0-9][A-Za-z0-9_.@-]*$")
+    owner_id: str = Field(..., min_length=1, max_length=128,
+                          pattern=r"^[A-Za-z0-9][A-Za-z0-9_.@-]*$")
+    scopes: list[str] = Field(default_factory=list, max_length=100)
+    pop_public_key: str | None = Field(default=None, max_length=512)
 
     @field_validator("agent_id", "owner_id")
     @classmethod
@@ -586,6 +599,29 @@ def create_contract(contract: ContractCreate, admin_key: str = Depends(verify_ad
     """
     if contract.max_actions < 1 or contract.ttl_seconds < 60:
         raise HTTPException(status_code=400, detail="max_actions >= 1 and ttl_seconds >= 60 required.")
+    if contract.max_actions > 100000 or contract.ttl_seconds > 30 * 86400:
+        raise HTTPException(status_code=400,
+                            detail="max_actions <= 100000 and ttl_seconds <= 30 days required.")
+    if len(contract.intent) > 512 or len(contract.scopes) > 50:
+        raise HTTPException(status_code=400, detail="intent/scopes too large.")
+    checks_spec = contract.limits.get("verification", [])
+    if not isinstance(checks_spec, list) or len(checks_spec) > 20:
+        raise HTTPException(status_code=400,
+                            detail="limits.verification must be a list of at most 20 checks.")
+    for chk in checks_spec:
+        if not isinstance(chk, dict) or chk.get("type") not in (
+                "file_exists", "file_contains", "http_status", "github_pr"):
+            raise HTTPException(status_code=400, detail=f"Invalid verification check: {chk!r:.120}")
+        if chk["type"] == "http_status":
+            parsed = urllib.parse.urlparse(str(chk.get("url", "")))
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise HTTPException(status_code=400,
+                                    detail="http_status probe needs an http(s) URL.")
+        if chk["type"] == "github_pr":
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(chk.get("repo", ""))) \
+                    or not isinstance(chk.get("number"), int):
+                raise HTTPException(status_code=400,
+                                    detail="github_pr probe needs repo 'owner/name' and integer number.")
     now = time.time()
     contract_id = str(uuid.uuid4())
     canonical = json.dumps({
@@ -657,11 +693,35 @@ def _run_verification_check(check: dict) -> dict:
             ok = os.path.exists(check["path"])
             return {**check, "passed": ok, "observed": "exists" if ok else "missing"}
         if kind == "file_contains":
+            needle = str(check["contains"])
+            ok = False
             with open(check["path"], encoding="utf-8", errors="replace") as fh:
-                ok = check["contains"] in fh.read()
+                tail = ""
+                for _ in range(64):  # cap probe read at ~4MB
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    if needle in tail + chunk:
+                        ok = True
+                        break
+                    tail = chunk[-len(needle):] if needle else ""
             return {**check, "passed": ok,
                     "observed": "contains expected text" if ok else "expected text not found"}
         if kind == "http_status":
+            parsed = urllib.parse.urlparse(str(check["url"]))
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                return {**check, "passed": False, "observed": "blocked: non-http(s) probe URL"}
+            if os.getenv("SCOPR_ALLOW_PRIVATE_PROBES", "").lower() not in ("1", "true"):
+                try:
+                    infos = socket.getaddrinfo(parsed.hostname, None)
+                except Exception:
+                    infos = []
+                for info in infos:
+                    ip = ipaddress.ip_address(info[4][0])
+                    if ip.is_private or ip.is_loopback or ip.is_link_local \
+                            or ip.is_reserved or ip.is_multicast:
+                        return {**check, "passed": False,
+                                "observed": "blocked: probe resolves to non-public address"}
             req = urllib.request.Request(check["url"], method="GET")
             try:
                 with urllib.request.urlopen(req, timeout=5) as resp:
@@ -701,16 +761,21 @@ def done_claim(contract_id: str, agent_id: str,
     """
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT client_secret_hash FROM agents WHERE agent_id = ?", (agent_id,))
+        cursor.execute("SELECT client_secret_hash, status FROM agents WHERE agent_id = ?", (agent_id,))
         agent = cursor.fetchone()
         stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
         if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
+        if agent["status"] != "active":
+            raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
         cursor.execute("SELECT * FROM task_contracts WHERE contract_id = ?", (contract_id,))
         row = cursor.fetchone()
         contract = dict(row) if row else None
     if not contract or contract["agent_id"] != agent_id:
         raise HTTPException(status_code=404, detail="Contract not found for this agent.")
+    if contract["status"] != "active" or contract["expires_at"] <= time.time():
+        raise HTTPException(status_code=409,
+                            detail=f"Contract is {contract['status']} or expired; done-claim not accepted.")
     checks_spec = json.loads(contract["limits"]).get("verification", [])
     if not checks_spec:
         raise HTTPException(status_code=400,
@@ -789,11 +854,12 @@ def verify_receipt(receipt: dict, admin_key: str = Depends(verify_admin)):
     """Check a receipt has not been edited since issue."""
     signature = receipt.pop("signature", None)
     receipt.pop("signature_scheme", None)
-    if not signature:
+    if not signature or not isinstance(signature, str):
         return {"valid": False, "reason": "missing signature"}
     canonical = json.dumps(receipt, sort_keys=True, default=str)
     expected = hmac.new(JWT_SECRET.encode(), canonical.encode(), hashlib.sha256).hexdigest()
-    return {"valid": hmac.compare_digest(signature, expected)}
+    return {"valid": hmac.compare_digest(signature.encode("utf-8", "replace"),
+                                         expected.encode())}
 
 
 class ClaimCreate(BaseModel):
@@ -815,29 +881,54 @@ _READ_INTENT_WORDS = ("review", "inspect", "audit", "read", "analyse", "analyze"
                       "investigate", "check", "report", "summar")
 
 
+_WRITE_INTENT_WORDS = ("delete", "edit", "write", "fix", "implement",
+                       "migrate", "remove", "refactor", "deploy", "modify",
+                       "patch", "rename", "replace", "overwrite", "destroy")
+
+
 def _infer_mode(intent: str) -> str:
     """Review/inspect jobs default to read claims so they never block writers
-    (real-data replay: most overlaps were benign reviews/docs)."""
-    lowered = intent.lower()
-    return "read" if any(w in lowered for w in _READ_INTENT_WORDS) else "write"
+    (real-data replay: most overlaps were benign reviews/docs). Any write
+    verb overrides: 'review then delete everything' is a write job."""
+    words = set(re.findall(r"[a-z]+", intent.lower()))
+    if any(w in words or any(x.startswith(w) for x in words)
+           for w in _WRITE_INTENT_WORDS):
+        return "write"
+    return "read" if any(w in words or any(x.startswith(w) for x in words)
+                         for w in _READ_INTENT_WORDS) else "write"
 
 
 def _normalize_resource(resource: str) -> str:
-    """Collapse //, ./ and ../ so traversal spellings cannot bypass claims:
-    repo:o/r/../r/secret.py is repo:o/r/secret.py."""
+    """Canonicalise so spelling tricks cannot bypass claims: traversal
+    (../, //, ./), backslashes, URL-encoding (%73ecret), case (SECRET.PY,
+    REPO:), zero-width/control chars, unicode decomposition, trailing
+    dots/spaces and ;-params all map to one canonical resource.
+    Casefolding may over-conflict on case-sensitive filesystems; for a
+    referee, a false stop beats a silent bypass."""
+    resource = unicodedata.normalize("NFC", resource)
+    resource = "".join(ch for ch in resource
+                       if unicodedata.category(ch) not in ("Cf", "Cc"))
+    for _ in range(3):  # peel nested URL-encoding
+        decoded = urllib.parse.unquote(resource)
+        if decoded == resource:
+            break
+        resource = decoded
+    resource = resource.replace("\\", "/")
     prefix, sep, rest = resource.partition(":")
     if not sep:
         prefix, rest = "", resource
+    prefix = prefix.strip().strip(":").casefold()
+    rest = rest.lstrip(":")
     parts = []
     for seg in rest.split("/"):
-        seg = seg.strip()
+        seg = seg.split(";")[0].strip().rstrip(". ")
         if seg in ("", "."):
             continue
         if seg == "..":
             if parts:
                 parts.pop()
             continue
-        parts.append(seg)
+        parts.append(seg.casefold())
     normalized = "/".join(parts)
     return f"{prefix}:{normalized}" if prefix else normalized
 
@@ -919,9 +1010,11 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
         conflicts = [dict(r) for r in cursor.fetchall()
                      if _resources_overlap(claim.resource, r["resource"])
                      and _claims_conflict(claim.mode, r["mode"])]
+        def _intent_key(text):
+            return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
         duplicates = [c for c in conflicts
                       if c["holder_owner"] == agent["owner_id"]
-                      and c["intent"].strip().lower() == claim.intent.strip().lower()]
+                      and _intent_key(c["intent"]) == _intent_key(claim.intent)]
         if duplicates:
             conn.commit()
             log_audit_event(
@@ -955,6 +1048,19 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
                 "message": "Another agent holds a conflicting claim. Stop and ask a human which job wins.",
                 "conflicts": conflicts,
             })
+        active_count = cursor.execute(
+            "SELECT COUNT(*) FROM resource_claims WHERE agent_id = ?"
+            " AND status = 'active'", (claim.agent_id,)).fetchone()[0]
+        if active_count >= 100:
+            conn.commit()
+            log_audit_event(claim.agent_id, "claim_flood_blocked",
+                            "Active claim cap reached.",
+                            outcome="denied",
+                            details={"active_claims": active_count})
+            raise HTTPException(status_code=429, detail={
+                "verdict": "claim_cap_reached",
+                "message": "Too many active claims for this agent. "
+                           "Release or let claims expire first."})
         claim_id = str(uuid.uuid4())
         cursor.execute(
             "INSERT INTO resource_claims (claim_id, agent_id, resource, intent, mode, status, created_at, expires_at)"
@@ -988,11 +1094,13 @@ def claim_heartbeat(claim_id: str, agent_id: str, ttl_seconds: int = 900,
     now = time.time()
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT client_secret_hash FROM agents WHERE agent_id = ?", (agent_id,))
+        cursor.execute("SELECT client_secret_hash, status FROM agents WHERE agent_id = ?", (agent_id,))
         agent = cursor.fetchone()
         stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
         if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
+        if agent["status"] != "active":
+            raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
         cursor.execute(
             "UPDATE resource_claims SET expires_at = ? WHERE claim_id = ?"
             " AND agent_id = ? AND status = 'active' AND expires_at > ?",
@@ -1008,11 +1116,13 @@ def release_claim(claim_id: str, agent_id: str, agent_secret: str = Security(age
     """Release a claim early (only the owning agent, with its own secret)."""
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT client_secret_hash FROM agents WHERE agent_id = ?", (agent_id,))
+        cursor.execute("SELECT client_secret_hash, status FROM agents WHERE agent_id = ?", (agent_id,))
         agent = cursor.fetchone()
         stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
         if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
+        if agent["status"] != "active":
+            raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
         cursor.execute(
             "UPDATE resource_claims SET status='released' WHERE claim_id = ? AND agent_id = ? AND status='active'",
             (claim_id, agent_id))
@@ -1107,7 +1217,7 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
             sig_b64 = request.headers.get("x-scopr-pop")
             ts_raw = request.headers.get("x-scopr-pop-timestamp")
             nonce = request.headers.get("x-scopr-pop-nonce")
-            if not sig_b64 or not ts_raw or not nonce:
+            if not sig_b64 or not ts_raw or not nonce or len(nonce) > 128 or len(sig_b64) > 256:
                 log_audit_event(agent_id, "token_rejected", "Missing proof-of-possession signature.",
                                 outcome="denied", scope=payload.get("scope"),
                                 details={"reason": "pop_missing", "jti": payload.get("jti")})
@@ -1164,8 +1274,18 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
                                     details={"reason": "contract_budget_exhausted",
                                              "contract_id": payload["contract_id"]})
                     raise HTTPException(status_code=401, detail="Scopr Guard: Task contract budget exhausted.")
-                cursor.execute("UPDATE task_contracts SET actions_used = actions_used + 1 WHERE contract_id = ?",
-                               (payload["contract_id"],))
+                cursor.execute(
+                    "UPDATE task_contracts SET actions_used = actions_used + 1"
+                    " WHERE contract_id = ? AND status = 'active'"
+                    " AND actions_used < max_actions",
+                    (payload["contract_id"],))
+                if cursor.rowcount == 0:
+                    conn.rollback()
+                    log_audit_event(agent_id, "token_rejected", "Task contract action budget exhausted (race).",
+                                    outcome="denied", scope=payload.get("scope"),
+                                    details={"reason": "contract_budget_exhausted",
+                                             "contract_id": payload["contract_id"]})
+                    raise HTTPException(status_code=401, detail="Scopr Guard: Task contract budget exhausted.")
                 conn.commit()
 
         return payload

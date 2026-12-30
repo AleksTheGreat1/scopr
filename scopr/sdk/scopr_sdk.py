@@ -10,6 +10,7 @@ import requests
 import base64
 import secrets as _secrets
 import time
+from urllib.parse import quote as _quote
 
 
 def generate_pop_keypair():
@@ -200,7 +201,7 @@ class ScoprClient:
 
     def release_claim(self, agent_id: str, claim_id: str) -> dict:
         response = self.session.post(
-            f"{self.base_url}/claims/{claim_id}/release",
+            f"{self.base_url}/claims/{_quote(claim_id, safe='')}/release",
             params={"agent_id": agent_id},
             headers={"X-Agent-Secret": self.agent_secret},
             timeout=self.timeout,
@@ -213,7 +214,7 @@ class ScoprClient:
                         ttl_seconds: int = 900) -> dict:
         """Renew a claim while working. No heartbeat = claim lapses."""
         response = self.session.post(
-            f"{self.base_url}/claims/{claim_id}/heartbeat",
+            f"{self.base_url}/claims/{_quote(claim_id, safe='')}/heartbeat",
             params={"agent_id": agent_id, "ttl_seconds": ttl_seconds},
             headers={"X-Agent-Secret": self.agent_secret},
             timeout=self.timeout,
@@ -254,7 +255,7 @@ class ScoprClient:
     def claim_done(self, agent_id: str, contract_id: str) -> dict:
         """Claim the contract job is done; referee verifies against reality."""
         response = self.session.post(
-            f"{self.base_url}/contracts/{contract_id}/done-claim",
+            f"{self.base_url}/contracts/{_quote(contract_id, safe='')}/done-claim",
             params={"agent_id": agent_id},
             headers={"X-Agent-Secret": self.agent_secret}, timeout=self.timeout)
         if response.status_code != 200:
@@ -273,7 +274,7 @@ class ScoprClient:
     def get_agent_status(self, admin_key: str, agent_id: str) -> dict:
         """Admin: agent status and granted scopes (no secret material)."""
         response = self.session.get(
-            f"{self.base_url}/agents/{agent_id}",
+            f"{self.base_url}/agents/{_quote(agent_id, safe='')}",
             headers={"X-Admin-Key": admin_key}, timeout=self.timeout)
         if response.status_code != 200:
             raise RuntimeError(
@@ -298,7 +299,7 @@ class ScoprClient:
         Invalidates previously minted tokens (token_version increment).
         """
         response = self.session.post(
-            f"{self.base_url}/agents/{agent_id}/pop-key",
+            f"{self.base_url}/agents/{_quote(agent_id, safe='')}/pop-key",
             json={"public_key": public_key},
             headers={"X-Admin-Key": admin_key},
             timeout=self.timeout,
@@ -309,7 +310,7 @@ class ScoprClient:
 
     def rotate_secret(self, admin_key: str, agent_id: str) -> dict:
         response = self.session.post(
-            f"{self.base_url}/agents/{agent_id}/rotate-secret",
+            f"{self.base_url}/agents/{_quote(agent_id, safe='')}/rotate-secret",
             headers={"X-Admin-Key": admin_key},
             timeout=self.timeout,
         )
@@ -319,7 +320,7 @@ class ScoprClient:
 
     def reactivate_agent(self, admin_key: str, agent_id: str) -> dict:
         response = self.session.post(
-            f"{self.base_url}/agents/{agent_id}/reactivate",
+            f"{self.base_url}/agents/{_quote(agent_id, safe='')}/reactivate",
             headers={"X-Admin-Key": admin_key},
             timeout=self.timeout,
         )
@@ -330,7 +331,7 @@ class ScoprClient:
     def revoke_agent(self, admin_key: str, agent_id: str) -> dict:
         """Instant kill-switch for an agent (admin only)."""
         response = self.session.post(
-            f"{self.base_url}/agents/{agent_id}/revoke",
+            f"{self.base_url}/agents/{_quote(agent_id, safe='')}/revoke",
             headers={"X-Admin-Key": admin_key},
             timeout=self.timeout,
         )

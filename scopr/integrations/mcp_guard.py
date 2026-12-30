@@ -16,7 +16,7 @@ class McpGuard:
         self.tool_scopes = dict(tool_scopes)
 
     def scope_for(self, tool_name: str) -> str:
-        if tool_name not in self.tool_scopes:
+        if not isinstance(tool_name, str) or tool_name not in self.tool_scopes:
             raise PermissionError(f"Scopr MCP Guard: no scope mapped for tool '{tool_name}' (fail closed)")
         return self.tool_scopes[tool_name]
 
