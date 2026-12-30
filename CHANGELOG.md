@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.12 — 2026-12-31
+
+Adversarial rounds 3-4 hardening: claim-spelling normalisation,
+read-intent spoof, duplicate evasion, revoked contract/agent abuse,
+atomic contract budget, probe SSRF blocking, claim flooding cap,
+MCP guard fail-closed, SDK path quoting. Validated on 13,358 real
+agent edit sessions. 45 tests passing.
+
 ## v0.3.11 — 2026-12-31
 
 Adversarial round 2: trailing-whitespace resource bypass fixed.
