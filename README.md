@@ -327,7 +327,7 @@ scopr/
 * [x] Per-agent credentials (admin key can no longer mint tokens)
 * [x] Structured JSON audit telemetry (stdout + SQLite, denials included)
 * [x] Prompt-injection honeypot demo
-* [ ] Proof-of-Possession / mTLS-bound tokens
+* [x] Proof-of-Possession tokens (Ed25519, v0.3.2)
 * [ ] OAuth provider integrations
 * [ ] More granular, policy-based permissions
 * [ ] Agent-to-agent authorization
@@ -335,7 +335,8 @@ scopr/
 * [ ] PostgreSQL support
 * [ ] Rate limiting on token issuance and revocation endpoints
 * [ ] Web-based administration dashboard
-* [ ] Integration with popular AI agent frameworks (MCP, LangChain, CrewAI, etc.)
+* [x] Framework examples (MCP guard, LangChain, OpenAI Agents, Claude tool use)
+* [x] Agent Referee: claims, contracts, done-verification, signed receipts (v0.3.3–v0.3.8)
 
 ---
 
