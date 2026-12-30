@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.10 — 2026-12-31
+
+Load-test fixes: claim lookup indexed + prefix-filtered in SQL,
+SQLite WAL mode. Claims throughput 6/s → 170/s (TestClient, 50 agents).
+Adversarial self-test (20 attacks): fixed path-traversal claim bypass
+(../, //, ./ spellings), LIKE-wildcard matching, oversized-input 500.
+45 tests passing.
+
 ## v0.3.9 — 2026-12-31
 
 Suite v3 alignment: claim_warning and claim_too_broad now audit-logged

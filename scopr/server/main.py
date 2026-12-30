@@ -93,6 +93,9 @@ def get_db():
     conn = sqlite3.connect(DB_FILE)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
@@ -147,6 +150,10 @@ def init_db():
                 expires_at REAL NOT NULL
             )
         """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_claims_active_resource"
+                     " ON resource_claims(status, resource)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_claims_agent"
+                     " ON resource_claims(agent_id, status)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS task_contracts (
                 contract_id TEXT PRIMARY KEY,
@@ -211,7 +218,7 @@ def log_audit_event(
         "description": description,
         "details": details or {},
     }
-    if AUDIT_STDOUT:
+    if os.getenv("SCOPR_AUDIT_STDOUT", "true").lower() not in ("0", "false", "no"):
         print(json.dumps(record, separators=(",", ":")), flush=True)
     try:
         with get_db() as conn:
@@ -791,8 +798,8 @@ def verify_receipt(receipt: dict, admin_key: str = Depends(verify_admin)):
 
 class ClaimCreate(BaseModel):
     agent_id: str = Field(..., min_length=1)
-    resource: str = Field(..., min_length=1)
-    intent: str = Field(..., min_length=1)
+    resource: str = Field(..., min_length=1, max_length=512)
+    intent: str = Field(..., min_length=1, max_length=512)
     mode: str | None = Field(default=None)
     ttl_seconds: int = Field(default=900)
 
@@ -813,6 +820,25 @@ def _infer_mode(intent: str) -> str:
     (real-data replay: most overlaps were benign reviews/docs)."""
     lowered = intent.lower()
     return "read" if any(w in lowered for w in _READ_INTENT_WORDS) else "write"
+
+
+def _normalize_resource(resource: str) -> str:
+    """Collapse //, ./ and ../ so traversal spellings cannot bypass claims:
+    repo:o/r/../r/secret.py is repo:o/r/secret.py."""
+    prefix, sep, rest = resource.partition(":")
+    if not sep:
+        prefix, rest = "", resource
+    parts = []
+    for seg in rest.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(seg)
+    normalized = "/".join(parts)
+    return f"{prefix}:{normalized}" if prefix else normalized
 
 
 def _resources_overlap(a: str, b: str) -> bool:
@@ -852,6 +878,7 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
     the resource. Claims expire (TTL) so a crashed agent cannot hold a
     resource forever.
     """
+    claim.resource = _normalize_resource(claim.resource)
     if claim.mode is None:
         claim.mode = _infer_mode(claim.intent)
     if claim.ttl_seconds < 10 or claim.ttl_seconds > 86400:
@@ -882,7 +909,12 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
             "SELECT c.claim_id, c.agent_id, c.resource, c.intent, c.mode, c.expires_at,"
             " a.owner_id AS holder_owner FROM resource_claims c"
             " JOIN agents a ON a.agent_id = c.agent_id"
-            " WHERE c.status = 'active' AND c.agent_id != ?", (claim.agent_id,))
+            " WHERE c.status = 'active' AND c.agent_id != ?"
+            " AND (c.resource = ? OR c.resource LIKE ? ESCAPE '\\'"
+            " OR ? LIKE c.resource || '/%')",
+            (claim.agent_id, claim.resource,
+             claim.resource.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%",
+             claim.resource))
         conflicts = [dict(r) for r in cursor.fetchall()
                      if _resources_overlap(claim.resource, r["resource"])
                      and _claims_conflict(claim.mode, r["mode"])]
