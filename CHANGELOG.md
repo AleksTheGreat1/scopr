@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.8 — 2026-12-30
+
+Precision fixes from the v0.3.7 re-replay:
+
+- Same owner + different intent on same file: granted with
+  `proceed_with_warning` instead of stop-and-ask.
+- Repo-root claims rejected (`claim_too_broad`) unless exclusive;
+  claim the files you will touch.
+- SDK: `heartbeat_claim()` and `with client.claims(...)` context
+  manager (claim, work, release in two lines).
+- 45 tests passing.
+
 ## v0.3.7 — 2026-12-30
 
 Real-data fixes from replaying 250,000 real agent sessions

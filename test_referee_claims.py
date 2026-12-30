@@ -27,7 +27,8 @@ def _fresh():
 
 
 def _agent(agent_id):
-    r = client.post("/agents", json={"agent_id": agent_id, "owner_id": "o", "scopes": []}, headers=ADMIN)
+    # distinct owners: cross-owner conflicts stop; same-owner warns (v0.3.8)
+    r = client.post("/agents", json={"agent_id": agent_id, "owner_id": f"owner_{agent_id}", "scopes": []}, headers=ADMIN)
     assert r.status_code == 201, r.text
     return r.json()["client_secret"]
 

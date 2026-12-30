@@ -56,9 +56,14 @@ class RealDataFixes(unittest.TestCase):
                   "Initial implementation", "write")
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.json()["detail"]["verdict"], "stop_and_ask")
-        # parent path overlaps child file
+        # repo-root write claim rejected as too broad
         r = claim("rdf_b", self.s2, "repo:twilio/twilio-java",
                   "Migrate build", "write")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["detail"]["verdict"], "claim_too_broad")
+        # parent path (exclusive) overlaps child file: stopped
+        r = claim("rdf_b", self.s2, "repo:twilio/twilio-java",
+                  "Migrate build", "exclusive")
         self.assertEqual(r.status_code, 409)
 
     def test_2_duplicate_session_same_owner_same_intent(self):
@@ -115,3 +120,19 @@ class RealDataFixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SameOwnerWarning(unittest.TestCase):
+    def test_same_owner_different_intent_warns_not_stops(self):
+        main.init_db()
+        with main.get_db() as conn:
+            conn.execute("DELETE FROM resource_claims WHERE resource LIKE 'repo:warn/%'")
+            conn.execute("DELETE FROM agents WHERE agent_id LIKE 'warn_%'")
+            conn.commit()
+        s1 = make_agent("warn_a", "same_owner")
+        s2 = make_agent("warn_b", "same_owner")
+        r = claim("warn_a", s1, "repo:warn/app/main.py", "Refactor parser", "write")
+        self.assertEqual(r.status_code, 201)
+        r = claim("warn_b", s2, "repo:warn/app/main.py", "Add logging", "write")
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.json()["verdict"], "proceed_with_warning")

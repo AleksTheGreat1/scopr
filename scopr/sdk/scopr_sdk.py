@@ -2,6 +2,7 @@
 # Licensed under the Business Source License 1.1. See LICENSE.
 # Commercial use requires a separate licence from the Licensor.
 
+import contextlib
 import functools
 import inspect
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -207,6 +208,34 @@ class ScoprClient:
         if response.status_code != 200:
             raise RuntimeError(f"Scopr claim release failed: {self._detail(response)}")
         return response.json()
+
+    def heartbeat_claim(self, agent_id: str, claim_id: str,
+                        ttl_seconds: int = 900) -> dict:
+        """Renew a claim while working. No heartbeat = claim lapses."""
+        response = self.session.post(
+            f"{self.base_url}/claims/{claim_id}/heartbeat",
+            params={"agent_id": agent_id, "ttl_seconds": ttl_seconds},
+            headers={"X-Agent-Secret": self.agent_secret},
+            timeout=self.timeout,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Scopr heartbeat failed: {self._detail(response)}")
+        return response.json()
+
+    @contextlib.contextmanager
+    def claims(self, agent_id: str, resource: str, intent: str,
+               mode: str = "write", ttl_seconds: int = 900):
+        """Claim, work, release — two lines:
+
+            with client.claims("agent_1", "repo:o/r/pom.xml", "Fix build"):
+                edit_the_file()
+        """
+        granted = self.claim_resource(agent_id, resource, intent,
+                                      mode=mode, ttl_seconds=ttl_seconds)
+        try:
+            yield granted
+        finally:
+            self.release_claim(agent_id, granted["claim_id"])
 
     def create_contract(self, admin_key: str, agent_id: str, intent: str,
                         scopes: list, limits: dict | None = None,

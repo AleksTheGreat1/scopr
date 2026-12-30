@@ -822,6 +822,17 @@ def _resources_overlap(a: str, b: str) -> bool:
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
+def _is_root_claim(resource: str) -> bool:
+    """repo:owner/name or repo:owner/name/<name> claims the whole repo.
+    One sloppy root claim blocks everyone (seen in real-data replay)."""
+    if not resource.startswith("repo:"):
+        return False
+    parts = resource[5:].strip("/").split("/")
+    if len(parts) == 2:
+        return True
+    return len(parts) == 3 and parts[2] == parts[1]
+
+
 def _claims_conflict(new_mode: str, existing_mode: str) -> bool:
     """Referee rule: readers can share; writers and exclusive claims cannot
     overlap with another agent's write/exclusive claim on the same resource."""
@@ -845,6 +856,11 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
         claim.mode = _infer_mode(claim.intent)
     if claim.ttl_seconds < 10 or claim.ttl_seconds > 86400:
         raise HTTPException(status_code=400, detail="ttl_seconds must be between 10 and 86400.")
+    if _is_root_claim(claim.resource) and claim.mode != "exclusive":
+        raise HTTPException(status_code=400, detail={
+            "verdict": "claim_too_broad",
+            "message": "Repo-root claims need mode=exclusive. "
+                       "Claim the files you will touch instead."})
     now = time.time()
     with get_db() as conn:
         cursor = conn.cursor()
@@ -884,6 +900,8 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
                            "Reuse that session instead of starting a duplicate.",
                 "conflicts": duplicates,
             })
+        warnings = [c for c in conflicts if c["holder_owner"] == agent["owner_id"]]
+        conflicts = [c for c in conflicts if c["holder_owner"] != agent["owner_id"]]
         if conflicts:
             conn.commit()
             log_audit_event(
@@ -909,9 +927,14 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
     log_audit_event(claim.agent_id, "claim_granted",
                     f"Claimed {claim.resource} ({claim.mode}): {claim.intent}",
                     details={"resource": claim.resource, "mode": claim.mode, "claim_id": claim_id})
-    return {"status": "granted", "claim_id": claim_id, "agent_id": claim.agent_id,
-            "resource": claim.resource, "mode": claim.mode,
-            "expires_at": now + claim.ttl_seconds}
+    result = {"status": "granted", "claim_id": claim_id, "agent_id": claim.agent_id,
+              "resource": claim.resource, "mode": claim.mode,
+              "expires_at": now + claim.ttl_seconds}
+    if warnings:
+        # Same owner's parallel job on the same file: proceed, but say so.
+        result["verdict"] = "proceed_with_warning"
+        result["warnings"] = warnings
+    return result
 
 
 @app.post("/claims/{claim_id}/heartbeat")
