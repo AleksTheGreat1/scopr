@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.3.7 — 2026-12-30
+
+Real-data fixes from replaying 250,000 real agent sessions
+(AgentLogs, CC BY 4.0):
+
+- Path-level claims: `repo:x/pom.xml` and `repo:x/README.md` no
+  longer block each other; parent/child paths still conflict.
+- Duplicate-session verdict: same owner + same intent + overlapping
+  claim returns `duplicate_session` instead of stop-and-ask.
+- Review/inspect intents default to read claims.
+- Claim heartbeat (`POST /claims/{id}/heartbeat`): no heartbeat,
+  claim lapses — crashed agents cannot hold resources forever.
+- `github_pr` done-verification probe: done means the PR merged.
+- 44 tests passing.
+
 ## v0.3.6 — 2026-12-29
 
 Agent Referee step 5: signed verdict receipt.

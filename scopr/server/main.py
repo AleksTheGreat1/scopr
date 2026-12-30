@@ -663,6 +663,21 @@ def _run_verification_check(check: dict) -> dict:
                 status = exc.code
             return {**check, "passed": status == check.get("equals", 200),
                     "observed": f"HTTP {status}"}
+        if kind == "github_pr":
+            # Done = the PR actually merged, not the agent saying so.
+            url = f"https://api.github.com/repos/{check['repo']}/pulls/{check['number']}"
+            headers = {"Accept": "application/vnd.github+json",
+                       "User-Agent": "scopr-referee"}
+            token = os.environ.get("GITHUB_TOKEN")
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                pr = json.loads(resp.read().decode())
+            merged = bool(pr.get("merged"))
+            state = pr.get("state")
+            observed = "merged" if merged else f"{state}, not merged"
+            return {**check, "passed": merged, "observed": observed}
         return {**check, "passed": False, "observed": f"unknown check type: {kind}"}
     except Exception as exc:  # probe failure = not verified, never a pass
         return {**check, "passed": False, "observed": f"probe error: {type(exc).__name__}"}
@@ -778,15 +793,33 @@ class ClaimCreate(BaseModel):
     agent_id: str = Field(..., min_length=1)
     resource: str = Field(..., min_length=1)
     intent: str = Field(..., min_length=1)
-    mode: str = Field(default="write")
+    mode: str | None = Field(default=None)
     ttl_seconds: int = Field(default=900)
 
     @field_validator("mode")
     @classmethod
-    def check_mode(cls, value: str) -> str:
-        if value not in ("read", "write", "exclusive"):
+    def check_mode(cls, value: str | None) -> str | None:
+        if value is not None and value not in ("read", "write", "exclusive"):
             raise ValueError("mode must be read, write or exclusive")
         return value
+
+
+_READ_INTENT_WORDS = ("review", "inspect", "audit", "read", "analyse", "analyze",
+                      "investigate", "check", "report", "summar")
+
+
+def _infer_mode(intent: str) -> str:
+    """Review/inspect jobs default to read claims so they never block writers
+    (real-data replay: most overlaps were benign reviews/docs)."""
+    lowered = intent.lower()
+    return "read" if any(w in lowered for w in _READ_INTENT_WORDS) else "write"
+
+
+def _resources_overlap(a: str, b: str) -> bool:
+    """Path-level claims: repo:x, repo:x/pom.xml and repo:x/src overlap;
+    repo:x/pom.xml and repo:x/README.md do not."""
+    a, b = a.rstrip("/"), b.rstrip("/")
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
 def _claims_conflict(new_mode: str, existing_mode: str) -> bool:
@@ -808,13 +841,15 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
     the resource. Claims expire (TTL) so a crashed agent cannot hold a
     resource forever.
     """
+    if claim.mode is None:
+        claim.mode = _infer_mode(claim.intent)
     if claim.ttl_seconds < 10 or claim.ttl_seconds > 86400:
         raise HTTPException(status_code=400, detail="ttl_seconds must be between 10 and 86400.")
     now = time.time()
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT status, client_secret_hash FROM agents WHERE agent_id = ?", (claim.agent_id,))
+            "SELECT status, client_secret_hash, owner_id FROM agents WHERE agent_id = ?", (claim.agent_id,))
         agent = cursor.fetchone()
         stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
         if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
@@ -824,11 +859,31 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
         cursor.execute(
             "UPDATE resource_claims SET status='expired' WHERE status='active' AND expires_at <= ?", (now,))
         cursor.execute(
-            "SELECT claim_id, agent_id, intent, mode, expires_at FROM resource_claims"
-            " WHERE resource = ? AND status = 'active' AND agent_id != ?",
-            (claim.resource, claim.agent_id))
+            "SELECT c.claim_id, c.agent_id, c.resource, c.intent, c.mode, c.expires_at,"
+            " a.owner_id AS holder_owner FROM resource_claims c"
+            " JOIN agents a ON a.agent_id = c.agent_id"
+            " WHERE c.status = 'active' AND c.agent_id != ?", (claim.agent_id,))
         conflicts = [dict(r) for r in cursor.fetchall()
-                     if _claims_conflict(claim.mode, r["mode"])]
+                     if _resources_overlap(claim.resource, r["resource"])
+                     and _claims_conflict(claim.mode, r["mode"])]
+        duplicates = [c for c in conflicts
+                      if c["holder_owner"] == agent["owner_id"]
+                      and c["intent"].strip().lower() == claim.intent.strip().lower()]
+        if duplicates:
+            conn.commit()
+            log_audit_event(
+                claim.agent_id, "claim_duplicate",
+                f"Duplicate session detected on {claim.resource}.",
+                outcome="denied",
+                details={"resource": claim.resource, "intent": claim.intent,
+                         "verdict": "duplicate_session"})
+            raise HTTPException(status_code=409, detail={
+                "verdict": "duplicate_session",
+                "resource": claim.resource,
+                "message": "You already have this exact job running. "
+                           "Reuse that session instead of starting a duplicate.",
+                "conflicts": duplicates,
+            })
         if conflicts:
             conn.commit()
             log_audit_event(
@@ -857,6 +912,31 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
     return {"status": "granted", "claim_id": claim_id, "agent_id": claim.agent_id,
             "resource": claim.resource, "mode": claim.mode,
             "expires_at": now + claim.ttl_seconds}
+
+
+@app.post("/claims/{claim_id}/heartbeat")
+def claim_heartbeat(claim_id: str, agent_id: str, ttl_seconds: int = 900,
+                    agent_secret: str = Security(agent_secret_header)):
+    """Renew a claim while the agent is alive. No heartbeat = claim lapses
+    at expiry, so a crashed/long session cannot hold a resource forever."""
+    if ttl_seconds < 10 or ttl_seconds > 86400:
+        raise HTTPException(status_code=400, detail="ttl_seconds must be between 10 and 86400.")
+    now = time.time()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT client_secret_hash FROM agents WHERE agent_id = ?", (agent_id,))
+        agent = cursor.fetchone()
+        stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
+        if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
+            raise HTTPException(status_code=403, detail="Invalid agent credentials.")
+        cursor.execute(
+            "UPDATE resource_claims SET expires_at = ? WHERE claim_id = ?"
+            " AND agent_id = ? AND status = 'active' AND expires_at > ?",
+            (now + ttl_seconds, claim_id, agent_id, now))
+        renewed = cursor.rowcount > 0
+        conn.commit()
+    return {"status": "renewed" if renewed else "not_found_or_expired",
+            "claim_id": claim_id, "expires_at": now + ttl_seconds if renewed else None}
 
 
 @app.post("/claims/{claim_id}/release")
