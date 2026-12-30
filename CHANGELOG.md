@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.11 — 2026-12-31
+
+Adversarial round 2: trailing-whitespace resource bypass fixed.
+Race, heartbeat/release ownership, contract budget, TTL abuse and
+probe-injection attacks all repelled (11/11). 45 tests passing.
+
 ## v0.3.10 — 2026-12-31
 
 Load-test fixes: claim lookup indexed + prefix-filtered in SQL,

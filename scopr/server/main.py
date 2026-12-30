@@ -830,6 +830,7 @@ def _normalize_resource(resource: str) -> str:
         prefix, rest = "", resource
     parts = []
     for seg in rest.split("/"):
+        seg = seg.strip()
         if seg in ("", "."):
             continue
         if seg == "..":
