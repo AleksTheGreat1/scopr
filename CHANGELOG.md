@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.3.9 — 2026-12-31
+
+Suite v3 alignment: claim_warning and claim_too_broad now audit-logged
+so CyberGuard v0.3.0 can detect them. 45 tests passing.
+
 ## v0.3.8 — 2026-12-30
 
 Precision fixes from the v0.3.7 re-replay:

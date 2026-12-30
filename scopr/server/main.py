@@ -857,6 +857,10 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
     if claim.ttl_seconds < 10 or claim.ttl_seconds > 86400:
         raise HTTPException(status_code=400, detail="ttl_seconds must be between 10 and 86400.")
     if _is_root_claim(claim.resource) and claim.mode != "exclusive":
+        log_audit_event(claim.agent_id, "claim_too_broad",
+                        f"Repo-root claim rejected: {claim.resource}",
+                        outcome="denied",
+                        details={"resource": claim.resource, "verdict": "claim_too_broad"})
         raise HTTPException(status_code=400, detail={
             "verdict": "claim_too_broad",
             "message": "Repo-root claims need mode=exclusive. "
@@ -931,6 +935,10 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
               "resource": claim.resource, "mode": claim.mode,
               "expires_at": now + claim.ttl_seconds}
     if warnings:
+        log_audit_event(claim.agent_id, "claim_warning",
+                        f"Same-owner parallel claim on {claim.resource}",
+                        details={"resource": claim.resource,
+                                 "verdict": "proceed_with_warning"})
         # Same owner's parallel job on the same file: proceed, but say so.
         result["verdict"] = "proceed_with_warning"
         result["warnings"] = warnings
