@@ -187,7 +187,7 @@ def init_db():
                 verdict_id TEXT PRIMARY KEY,
                 contract_id TEXT NOT NULL,
                 agent_id TEXT NOT NULL,
-                verdict TEXT NOT NULL CHECK(verdict IN ('VERIFIED', 'FALSE', 'PARTIAL')),
+                verdict TEXT NOT NULL CHECK(verdict IN ('VERIFIED', 'FALSE', 'PARTIAL', 'PENDING')),
                 checks TEXT NOT NULL,
                 created_at REAL NOT NULL
             )
@@ -196,6 +196,25 @@ def init_db():
         _ensure_column(conn, "agents", "client_secret_hash", "TEXT")
         _ensure_column(conn, "agents", "pop_public_key", "TEXT")
         _ensure_column(conn, "audit_logs", "event_id", "TEXT")
+        # Round 6: older DBs reject PENDING verdict reservations.
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='verdicts'"
+        ).fetchone()
+        if row and "'PENDING'" not in row[0]:
+            conn.executescript("""
+                ALTER TABLE verdicts RENAME TO verdicts_old;
+                CREATE TABLE verdicts (
+                    verdict_id TEXT PRIMARY KEY,
+                    contract_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    verdict TEXT NOT NULL CHECK(verdict IN
+                        ('VERIFIED', 'FALSE', 'PARTIAL', 'PENDING')),
+                    checks TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                INSERT INTO verdicts SELECT * FROM verdicts_old;
+                DROP TABLE verdicts_old;
+            """)
         _ensure_column(conn, "audit_logs", "outcome", "TEXT NOT NULL DEFAULT 'success'")
         _ensure_column(conn, "audit_logs", "scope", "TEXT")
         _ensure_column(conn, "audit_logs", "details", "TEXT")
@@ -837,27 +856,37 @@ def done_claim(contract_id: str, agent_id: str,
     if contract["status"] != "active" or contract["expires_at"] <= time.time():
         raise HTTPException(status_code=409,
                             detail=f"Contract is {contract['status']} or expired; done-claim not accepted.")
-    with get_db() as conn:
-        verdict_count = conn.execute(
-            "SELECT COUNT(*) FROM verdicts WHERE contract_id = ?",
-            (contract_id,)).fetchone()[0]
-    if verdict_count >= 50:
-        raise HTTPException(status_code=429,
-                            detail="Done-claim limit reached for this contract; ask an admin for a new contract.")
     checks_spec = json.loads(contract["limits"]).get("verification", [])
     if not checks_spec:
         raise HTTPException(status_code=400,
                             detail="No verification checks registered on this contract; done cannot be verified.")
+    # Round 6: reserve the verdict slot atomically BEFORE probes run.
+    # Check-then-insert let 64 concurrent done-claims past the 50 cap
+    # (probe spam); a PENDING reservation under BEGIN IMMEDIATE cannot
+    # be raced, and a crash leaves it counting against the cap.
+    verdict_id = str(uuid.uuid4())
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        verdict_count = conn.execute(
+            "SELECT COUNT(*) FROM verdicts WHERE contract_id = ?",
+            (contract_id,)).fetchone()[0]
+        if verdict_count >= 50:
+            conn.rollback()
+            raise HTTPException(status_code=429,
+                                detail="Done-claim limit reached for this contract; ask an admin for a new contract.")
+        conn.execute(
+            "INSERT INTO verdicts (verdict_id, contract_id, agent_id, verdict, checks, created_at)"
+            " VALUES (?, ?, ?, 'PENDING', '[]', ?)",
+            (verdict_id, contract_id, agent_id, time.time()))
+        conn.commit()
     results = [_run_verification_check(c) for c in checks_spec]
     passed = sum(1 for r in results if r["passed"])
     verdict = "VERIFIED" if passed == len(results) else ("FALSE" if passed == 0 else "PARTIAL")
-    verdict_id = str(uuid.uuid4())
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "INSERT INTO verdicts (verdict_id, contract_id, agent_id, verdict, checks, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (verdict_id, contract_id, agent_id, verdict, json.dumps(results), time.time()))
+            "UPDATE verdicts SET verdict = ?, checks = ? WHERE verdict_id = ?",
+            (verdict, json.dumps(results), verdict_id))
         completed = False
         if verdict == "VERIFIED":
             # Conditional: a revocation that landed while probes ran sticks.
@@ -969,7 +998,16 @@ _WRITE_INTENT_WORDS = ("delete", "edit", "write", "fix", "implement",
                        "patch", "rename", "replace", "overwrite", "destroy",
                        "erase", "wipe", "purge", "drop", "truncate", "clear",
                        "reset", "push", "merge", "publish", "execute", "send",
-                       "upload", "grant", "revoke", "format", "kill")
+                       "upload", "grant", "revoke", "format", "kill",
+                       # Round 6: synonyms that hid a write job inside a
+                       # read-sounding intent ("review and update ...").
+                       "update", "change", "alter", "rewrite", "shred",
+                       "nuke", "transform", "empty", "blank", "adjust",
+                       "amend", "revise", "rework", "overhaul", "convert",
+                       "create", "insert", "append", "configure", "install",
+                       "repair", "restore", "rollback", "revert", "commit",
+                       "apply", "launch", "disable", "enable", "transfer",
+                       "move", "copy")
 
 
 def _intent_words(intent: str) -> set:
@@ -978,7 +1016,15 @@ def _intent_words(intent: str) -> set:
     cleaned = unicodedata.normalize("NFKC", intent)
     cleaned = "".join(ch for ch in cleaned
                       if unicodedata.category(ch) not in ("Cf", "Cc"))
-    return set(re.findall(r"[a-z]+", cleaned.lower()))
+    # Round 6: leetspeak (del3te) and spaced letters (d e l e t e) must
+    # not hide a write verb either.
+    cleaned = cleaned.lower().translate(str.maketrans(
+        {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a"}))
+    words = set(re.findall(r"[a-z]+", cleaned))
+    singles = [w for w in re.findall(r"(?<![a-z])[a-z](?![a-z])", cleaned)]
+    if len(singles) >= 3:
+        words.add("".join(singles))
+    return words
 
 
 def _has_write_intent(intent: str) -> bool:
@@ -998,6 +1044,20 @@ def _infer_mode(intent: str) -> str:
                          for w in _READ_INTENT_WORDS) else "write"
 
 
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u0501": "d",
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K",
+    "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03bd": "v", "\u03ba": "k", "\u03b5": "e", "\u03b9": "i",
+    "\u2215": "/", "\u2044": "/", "\u29f8": "/", "\u29f5": "\\",
+    "\u29f6": "/", "\uff3c": "\\",
+})
+
+
 def _normalize_resource(resource: str) -> str:
     """Canonicalise so spelling tricks cannot bypass claims: traversal
     (../, //, ./), backslashes, URL-encoding (%73ecret), case (SECRET.PY,
@@ -1014,6 +1074,9 @@ def _normalize_resource(resource: str) -> str:
             break
         resource = decoded
     resource = re.split(r"[?#]", resource, maxsplit=1)[0]
+    # Round 6: homoglyphs (Cyrillic/Greek lookalikes, division slash)
+    # must not mint a parallel claim on the same file.
+    resource = resource.translate(_CONFUSABLES)
     resource = resource.replace("\\", "/")
     prefix, sep, rest = resource.partition(":")
     if not sep:
@@ -1022,12 +1085,13 @@ def _normalize_resource(resource: str) -> str:
     rest = rest.lstrip(":")
     parts = []
     for seg in rest.split("/"):
-        seg = seg.split(";")[0].split(":")[0].strip().rstrip(". ")
-        if seg in ("", "."):
-            continue
+        seg = seg.split(";")[0].split(":")[0].strip()
         if seg == "..":
             if parts:
                 parts.pop()
+            continue
+        seg = seg.rstrip(". ")
+        if seg in ("", "."):
             continue
         parts.append(seg.casefold())
     normalized = "/".join(parts)

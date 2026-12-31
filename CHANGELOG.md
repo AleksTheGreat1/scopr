@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.14 — 2026-12-31
+
+Final update of 2026. Adversarial round 6: 35 new attacks + 4,300 fuzz
+inputs, 16 vulnerabilities reproduced pre-fix, 35/35 repelled post-fix,
+0 server 500s. Write-synonym/leetspeak/spaced-letter read-claim bypasses,
+Cyrillic/Greek homoglyph and slash-variant claim spellings, traversal
+collapse ordering gap, and done-claim cap race (atomic PENDING verdict
+reservation) fixed. 54 tests. Load ~170 claims/s. Real-data replay
+headline unchanged: 13,358 sessions, 98.3% granted, 56 cross-owner
+stops, 176 duplicates.
+
 ## v0.3.13 — 2026-12-31
 
 24 new attacks, 20 reproduced pre-fix, 24/24 repelled post-fix:
