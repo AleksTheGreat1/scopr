@@ -39,7 +39,7 @@ Adversarial self-test (20 attacks): fixed path-traversal claim bypass
 ## v0.3.9 — 2026-12-31
 
 Suite v3 alignment: claim_warning and claim_too_broad now audit-logged
-so CyberGuard v0.3.0 can detect them. 45 tests passing.
+so Tripwr v0.3.0 can detect them. 45 tests passing.
 
 ## v0.3.8 — 2026-12-30
 
@@ -109,7 +109,7 @@ Agent Referee step 1: resource claims + conflict detection.
 - `POST /claims`: an agent claims a resource with a declared intent
   (read/write/exclusive, TTL expiry) using its own secret.
 - Conflicting claim by another agent → 409 `stop_and_ask` verdict
-  naming the holder, audit-logged as `claim_conflict` for CyberGuard.
+  naming the holder, audit-logged as `claim_conflict` for Tripwr.
 - Readers can share; exclusive blocks everyone; claims expire so a
   crashed agent cannot hold a resource forever.
 - `POST /claims/{id}/release`, `GET /claims?resource=` (admin view).
@@ -135,7 +135,7 @@ Proof-of-possession tokens: a stolen token alone is now useless.
 
 ## v0.3.1 — 2026-12-28
 
-Small operability update, preparing for the CyberGuard closed loop.
+Small operability update, preparing for the Tripwr closed loop.
 
 - `GET /health` liveness probe returning service name and version.
 - `GET /agents/{agent_id}` (admin only): agent status, token version, and

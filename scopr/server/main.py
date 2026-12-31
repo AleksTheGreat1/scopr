@@ -299,7 +299,7 @@ class ScopeGrant(BaseModel):
 
 @app.get("/health")
 def health():
-    """Liveness probe for operators and companion tools (e.g. CyberGuard)."""
+    """Liveness probe for operators and companion tools (e.g. Tripwr)."""
     return {"status": "ok", "service": "scopr", "version": VERSION}
 
 
@@ -818,7 +818,7 @@ def done_claim(contract_id: str, agent_id: str,
 
     Runs the admin-registered probes from the contract limits and stamps
     VERIFIED / PARTIAL / FALSE. A false claim is audit-logged for
-    CyberGuard. The agent's word alone never completes a contract.
+    Tripwr. The agent's word alone never completes a contract.
     """
     with get_db() as conn:
         cursor = conn.cursor()

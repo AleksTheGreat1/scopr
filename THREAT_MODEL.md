@@ -14,4 +14,4 @@
 
 ## Assumptions
 Operators grant narrow scopes, keep admin/agent secrets in environment
-variables, run Scopr on a trusted host, and monitor CyberGuard alerts.
+variables, run Scopr on a trusted host, and monitor Tripwr alerts.
