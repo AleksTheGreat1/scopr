@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.13 — 2026-12-31
+
+24 new attacks, 20 reproduced pre-fix, 24/24 repelled post-fix:
+owner-wide/empty claims, fullwidth/query/fragment/ADS claim spellings,
+read-mode hiding a delete intent, contract opt-out plain tokens,
+done-claim probe spam cap, HTTP probe redirect SSRF, receipt
+cross-job contamination and signature-scheme tamper, unnormalised
+claim listing, probe-spec validation, oversized inputs, done-claim vs
+revoke race, concurrent agent creation 500s, SDK endpoint host
+confusion, PoP nonce race. Health version now matches package version.
+Breaking: `repo:name` claims are root claims (exclusive only); agents
+under an active contract must mint with `contract_id`; probes no
+longer follow redirects.
+
 ## v0.3.12 — 2026-12-31
 
 Adversarial rounds 3-4 hardening: claim-spelling normalisation,

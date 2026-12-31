@@ -258,7 +258,7 @@ agent-bound forever.
 ## Agent Referee: Resource Claims (v0.3.3)
 
 Agents claim a resource with a declared intent before acting
-(`claim_resource(agent, "repo:backend", "migrate to Rust")`). If another
+(`claim_resource(agent, "repo:acme/backend/src", "migrate to Rust")`). If another
 agent holds a conflicting claim, the referee returns a **stop-and-ask**
 verdict instead of letting agents fight over shared systems. Claims
 expire; readers can share; exclusive claims block everyone.

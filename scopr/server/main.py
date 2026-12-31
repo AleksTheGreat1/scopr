@@ -22,13 +22,14 @@ import unicodedata
 import urllib.parse
 import ipaddress
 import socket
+import threading
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.3.6"
+VERSION = "0.3.13"
 app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version=VERSION)
 security = HTTPBearer()
 
@@ -84,6 +85,7 @@ def pop_thumbprint(public_key_b64: str) -> str:
 # Seen proof nonces: (agent_id, nonce) -> expiry epoch. Prevents replaying
 # the same signed proof inside its freshness window.
 _seen_pop_nonces: dict = {}
+_pop_nonce_lock = threading.Lock()
 POP_MAX_SKEW_SECONDS = 60
 
 
@@ -276,15 +278,15 @@ class AgentCreate(BaseModel):
         cleaned = []
         for scope in scopes:
             scope = scope.strip()
-            if not scope or any(char.isspace() for char in scope):
-                raise ValueError("scopes must be non-empty and contain no spaces")
+            if not scope or len(scope) > 128 or any(char.isspace() for char in scope):
+                raise ValueError("scopes must be 1-128 chars with no spaces")
             if scope not in cleaned:
                 cleaned.append(scope)
         return cleaned
 
 
 class ScopeGrant(BaseModel):
-    scope: str = Field(..., min_length=1)
+    scope: str = Field(..., min_length=1, max_length=128)
 
     @field_validator("scope")
     @classmethod
@@ -349,16 +351,20 @@ def create_agent(agent: AgentCreate, admin_key: str = Depends(verify_admin)):
         if cursor.fetchone():
             raise HTTPException(status_code=409, detail=f"Agent '{agent.agent_id}' already exists.")
 
-        cursor.execute(
-            "INSERT INTO agents (agent_id, owner_id, status, token_version, client_secret_hash, pop_public_key)"
-            " VALUES (?, ?, 'active', 1, ?, ?)",
-            (agent.agent_id, agent.owner_id, hash_agent_secret(client_secret), agent.pop_public_key),
-        )
-        cursor.executemany(
-            "INSERT INTO agent_scopes (agent_id, scope) VALUES (?, ?)",
-            [(agent.agent_id, scope) for scope in agent.scopes],
-        )
-        conn.commit()
+        try:
+            cursor.execute(
+                "INSERT INTO agents (agent_id, owner_id, status, token_version, client_secret_hash, pop_public_key)"
+                " VALUES (?, ?, 'active', 1, ?, ?)",
+                (agent.agent_id, agent.owner_id, hash_agent_secret(client_secret), agent.pop_public_key),
+            )
+            cursor.executemany(
+                "INSERT INTO agent_scopes (agent_id, scope) VALUES (?, ?)",
+                [(agent.agent_id, scope) for scope in agent.scopes],
+            )
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            raise HTTPException(status_code=409, detail=f"Agent '{agent.agent_id}' already exists.")
 
     log_audit_event(
         agent.agent_id,
@@ -400,7 +406,7 @@ def grant_scope(agent_id: str, grant: ScopeGrant, admin_key: str = Depends(verif
 
 
 class PopKeyRegister(BaseModel):
-    public_key: str = Field(..., min_length=1)
+    public_key: str = Field(..., min_length=1, max_length=512)
 
 
 @app.post("/agents/{agent_id}/pop-key")
@@ -538,6 +544,22 @@ def generate_agent_token(
             raise HTTPException(status_code=403, detail=f"Scope '{requested_scope}' not authorized.")
 
     contract = None
+    if not contract_id:
+        # Job-bound authority: an agent under an active contract may not
+        # opt out of its budget/limits by minting a plain token.
+        with get_db() as conn:
+            active = conn.execute(
+                "SELECT contract_id FROM task_contracts WHERE agent_id = ?"
+                " AND status = 'active' AND expires_at > ? LIMIT 1",
+                (agent_id, time.time())).fetchone()
+        if active:
+            log_audit_event(agent_id, "token_denied",
+                            "Agent is under an active task contract; contract_id required.",
+                            outcome="denied", scope=requested_scope,
+                            details={"reason": "contract_required",
+                                     "contract_id": active["contract_id"]})
+            raise HTTPException(status_code=403,
+                                detail="Agent is under an active task contract; mint with contract_id.")
     if contract_id:
         with get_db() as conn:
             cursor = conn.cursor()
@@ -581,7 +603,7 @@ def generate_agent_token(
 
 
 class ContractCreate(BaseModel):
-    agent_id: str = Field(..., min_length=1)
+    agent_id: str = Field(..., min_length=1, max_length=128)
     intent: str = Field(..., min_length=1)
     scopes: list[str] = Field(..., min_length=1)
     limits: dict = Field(default_factory=dict)
@@ -604,6 +626,15 @@ def create_contract(contract: ContractCreate, admin_key: str = Depends(verify_ad
                             detail="max_actions <= 100000 and ttl_seconds <= 30 days required.")
     if len(contract.intent) > 512 or len(contract.scopes) > 50:
         raise HTTPException(status_code=400, detail="intent/scopes too large.")
+    if any(not isinstance(sc, str) or not sc or len(sc) > 128
+           or any(ch.isspace() for ch in sc) for sc in contract.scopes):
+        raise HTTPException(status_code=400, detail="scopes must be 1-128 chars with no spaces.")
+    try:
+        limits_size = len(json.dumps(contract.limits))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="limits must be JSON-serialisable.")
+    if limits_size > 16384:
+        raise HTTPException(status_code=400, detail="limits too large (max 16 KiB).")
     checks_spec = contract.limits.get("verification", [])
     if not isinstance(checks_spec, list) or len(checks_spec) > 20:
         raise HTTPException(status_code=400,
@@ -612,14 +643,33 @@ def create_contract(contract: ContractCreate, admin_key: str = Depends(verify_ad
         if not isinstance(chk, dict) or chk.get("type") not in (
                 "file_exists", "file_contains", "http_status", "github_pr"):
             raise HTTPException(status_code=400, detail=f"Invalid verification check: {chk!r:.120}")
+        if chk["type"] in ("file_exists", "file_contains"):
+            path = chk.get("path")
+            if not isinstance(path, str) or not path or len(path) > 1024:
+                raise HTTPException(status_code=400,
+                                    detail="file probes need a path of 1-1024 chars.")
+        if chk["type"] == "file_contains":
+            contains = chk.get("contains")
+            if not isinstance(contains, str) or not contains or len(contains) > 4096:
+                raise HTTPException(status_code=400,
+                                    detail="file_contains probe needs 'contains' of 1-4096 chars.")
         if chk["type"] == "http_status":
             parsed = urllib.parse.urlparse(str(chk.get("url", "")))
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise HTTPException(status_code=400,
                                     detail="http_status probe needs an http(s) URL.")
+            equals = chk.get("equals", 200)
+            if isinstance(equals, bool) or not isinstance(equals, int) \
+                    or not 100 <= equals <= 599:
+                raise HTTPException(status_code=400,
+                                    detail="http_status probe 'equals' must be an HTTP status code.")
         if chk["type"] == "github_pr":
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(chk.get("repo", ""))) \
-                    or not isinstance(chk.get("number"), int):
+            repo = str(chk.get("repo", ""))
+            number = chk.get("number")
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) \
+                    or any(seg in (".", "..") for seg in repo.split("/")) \
+                    or isinstance(number, bool) or not isinstance(number, int) \
+                    or not 1 <= number <= 2147483647:
                 raise HTTPException(status_code=400,
                                     detail="github_pr probe needs repo 'owner/name' and integer number.")
     now = time.time()
@@ -681,6 +731,17 @@ def revoke_contract(contract_id: str, admin_key: str = Depends(verify_admin)):
     return {"status": "revoked", "contract_id": contract_id}
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Probes never follow redirects: a public URL must not bounce the
+    referee into a private address (SSRF) or leak probe headers."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _probe_open(req, timeout=5):
+    return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+
+
 def _run_verification_check(check: dict) -> dict:
     """Referee probe: independently read reality, never trust the agent.
 
@@ -724,7 +785,7 @@ def _run_verification_check(check: dict) -> dict:
                                 "observed": "blocked: probe resolves to non-public address"}
             req = urllib.request.Request(check["url"], method="GET")
             try:
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with _probe_open(req, timeout=5) as resp:
                     status = resp.status
             except urllib.error.HTTPError as exc:
                 status = exc.code
@@ -739,7 +800,7 @@ def _run_verification_check(check: dict) -> dict:
             if token:
                 headers["Authorization"] = f"Bearer {token}"
             req = urllib.request.Request(url, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with _probe_open(req, timeout=5) as resp:
                 pr = json.loads(resp.read().decode())
             merged = bool(pr.get("merged"))
             state = pr.get("state")
@@ -776,6 +837,13 @@ def done_claim(contract_id: str, agent_id: str,
     if contract["status"] != "active" or contract["expires_at"] <= time.time():
         raise HTTPException(status_code=409,
                             detail=f"Contract is {contract['status']} or expired; done-claim not accepted.")
+    with get_db() as conn:
+        verdict_count = conn.execute(
+            "SELECT COUNT(*) FROM verdicts WHERE contract_id = ?",
+            (contract_id,)).fetchone()[0]
+    if verdict_count >= 50:
+        raise HTTPException(status_code=429,
+                            detail="Done-claim limit reached for this contract; ask an admin for a new contract.")
     checks_spec = json.loads(contract["limits"]).get("verification", [])
     if not checks_spec:
         raise HTTPException(status_code=400,
@@ -790,15 +858,22 @@ def done_claim(contract_id: str, agent_id: str,
             "INSERT INTO verdicts (verdict_id, contract_id, agent_id, verdict, checks, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (verdict_id, contract_id, agent_id, verdict, json.dumps(results), time.time()))
+        completed = False
         if verdict == "VERIFIED":
-            cursor.execute("UPDATE task_contracts SET status='completed' WHERE contract_id = ?",
+            # Conditional: a revocation that landed while probes ran sticks.
+            cursor.execute("UPDATE task_contracts SET status='completed'"
+                           " WHERE contract_id = ? AND status = 'active'",
                            (contract_id,))
+            completed = cursor.rowcount > 0
         conn.commit()
     log_audit_event(agent_id, "done_claim_" + verdict.lower(),
                     f"Done claim on contract {contract_id}: {verdict} ({passed}/{len(results)} checks passed).",
                     outcome="allowed" if verdict == "VERIFIED" else "denied",
                     details={"contract_id": contract_id, "verdict": verdict,
                              "checks_passed": passed, "checks_total": len(results)})
+    if verdict == "VERIFIED" and not completed:
+        raise HTTPException(status_code=409,
+                            detail="Contract was revoked while verification ran; completion not applied.")
     return {"verdict": verdict, "verdict_id": verdict_id, "contract_id": contract_id,
             "checks": results}
 
@@ -823,12 +898,18 @@ def contract_receipt(contract_id: str, admin_key: str = Depends(verify_admin)):
         cursor.execute("SELECT verdict_id, verdict, checks, created_at FROM verdicts"
                        " WHERE contract_id = ? ORDER BY created_at", (contract_id,))
         verdicts = [{**dict(r), "checks": json.loads(r["checks"])} for r in cursor.fetchall()]
+        # Only this job's window: unrelated claims/events from other jobs
+        # must not be signed into this contract's receipt.
         cursor.execute("SELECT claim_id, resource, intent, mode, status, created_at, expires_at"
-                       " FROM resource_claims WHERE agent_id = ? ORDER BY created_at",
-                       (contract["agent_id"],))
+                       " FROM resource_claims WHERE agent_id = ? AND created_at >= ?"
+                       " ORDER BY created_at",
+                       (contract["agent_id"], contract["created_at"]))
         claims = [dict(r) for r in cursor.fetchall()]
+        window_start = datetime.datetime.fromtimestamp(
+            contract["created_at"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         cursor.execute("SELECT event_type, outcome, scope, description, timestamp FROM audit_logs"
-                       " WHERE agent_id = ? ORDER BY id DESC LIMIT 100", (contract["agent_id"],))
+                       " WHERE agent_id = ? AND timestamp >= ? ORDER BY id DESC LIMIT 100",
+                       (contract["agent_id"], window_start))
         events = [dict(r) for r in cursor.fetchall()][::-1]
     receipt = {
         "receipt_version": 1,
@@ -853,7 +934,9 @@ def contract_receipt(contract_id: str, admin_key: str = Depends(verify_admin)):
 def verify_receipt(receipt: dict, admin_key: str = Depends(verify_admin)):
     """Check a receipt has not been edited since issue."""
     signature = receipt.pop("signature", None)
-    receipt.pop("signature_scheme", None)
+    scheme = receipt.pop("signature_scheme", None)
+    if scheme != "HMAC-SHA256 over canonical JSON (signature field excluded)":
+        return {"valid": False, "reason": "unknown signature scheme"}
     if not signature or not isinstance(signature, str):
         return {"valid": False, "reason": "missing signature"}
     canonical = json.dumps(receipt, sort_keys=True, default=str)
@@ -863,7 +946,7 @@ def verify_receipt(receipt: dict, admin_key: str = Depends(verify_admin)):
 
 
 class ClaimCreate(BaseModel):
-    agent_id: str = Field(..., min_length=1)
+    agent_id: str = Field(..., min_length=1, max_length=128)
     resource: str = Field(..., min_length=1, max_length=512)
     intent: str = Field(..., min_length=1, max_length=512)
     mode: str | None = Field(default=None)
@@ -883,17 +966,34 @@ _READ_INTENT_WORDS = ("review", "inspect", "audit", "read", "analyse", "analyze"
 
 _WRITE_INTENT_WORDS = ("delete", "edit", "write", "fix", "implement",
                        "migrate", "remove", "refactor", "deploy", "modify",
-                       "patch", "rename", "replace", "overwrite", "destroy")
+                       "patch", "rename", "replace", "overwrite", "destroy",
+                       "erase", "wipe", "purge", "drop", "truncate", "clear",
+                       "reset", "push", "merge", "publish", "execute", "send",
+                       "upload", "grant", "revoke", "format", "kill")
+
+
+def _intent_words(intent: str) -> set:
+    # NFKC + strip format/control chars so zero-width/fullwidth spellings
+    # of a write verb cannot hide it from the referee.
+    cleaned = unicodedata.normalize("NFKC", intent)
+    cleaned = "".join(ch for ch in cleaned
+                      if unicodedata.category(ch) not in ("Cf", "Cc"))
+    return set(re.findall(r"[a-z]+", cleaned.lower()))
+
+
+def _has_write_intent(intent: str) -> bool:
+    words = _intent_words(intent)
+    return any(w in words or any(x.startswith(w) for x in words)
+               for w in _WRITE_INTENT_WORDS)
 
 
 def _infer_mode(intent: str) -> str:
     """Review/inspect jobs default to read claims so they never block writers
     (real-data replay: most overlaps were benign reviews/docs). Any write
     verb overrides: 'review then delete everything' is a write job."""
-    words = set(re.findall(r"[a-z]+", intent.lower()))
-    if any(w in words or any(x.startswith(w) for x in words)
-           for w in _WRITE_INTENT_WORDS):
+    if _has_write_intent(intent):
         return "write"
+    words = _intent_words(intent)
     return "read" if any(w in words or any(x.startswith(w) for x in words)
                          for w in _READ_INTENT_WORDS) else "write"
 
@@ -905,7 +1005,7 @@ def _normalize_resource(resource: str) -> str:
     dots/spaces and ;-params all map to one canonical resource.
     Casefolding may over-conflict on case-sensitive filesystems; for a
     referee, a false stop beats a silent bypass."""
-    resource = unicodedata.normalize("NFC", resource)
+    resource = unicodedata.normalize("NFKC", resource)
     resource = "".join(ch for ch in resource
                        if unicodedata.category(ch) not in ("Cf", "Cc"))
     for _ in range(3):  # peel nested URL-encoding
@@ -913,6 +1013,7 @@ def _normalize_resource(resource: str) -> str:
         if decoded == resource:
             break
         resource = decoded
+    resource = re.split(r"[?#]", resource, maxsplit=1)[0]
     resource = resource.replace("\\", "/")
     prefix, sep, rest = resource.partition(":")
     if not sep:
@@ -921,7 +1022,7 @@ def _normalize_resource(resource: str) -> str:
     rest = rest.lstrip(":")
     parts = []
     for seg in rest.split("/"):
-        seg = seg.split(";")[0].strip().rstrip(". ")
+        seg = seg.split(";")[0].split(":")[0].strip().rstrip(". ")
         if seg in ("", "."):
             continue
         if seg == "..":
@@ -946,7 +1047,9 @@ def _is_root_claim(resource: str) -> bool:
     if not resource.startswith("repo:"):
         return False
     parts = resource[5:].strip("/").split("/")
-    if len(parts) == 2:
+    if len(parts) in (1, 2):
+        # repo:name is ambiguous (repo shorthand vs owner-wide): treat it
+        # as a root claim so it cannot silently block every repo:owner/*
         return True
     return len(parts) == 3 and parts[2] == parts[1]
 
@@ -973,6 +1076,21 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
     claim.resource = _normalize_resource(claim.resource)
     if claim.mode is None:
         claim.mode = _infer_mode(claim.intent)
+    elif claim.mode == "read" and _has_write_intent(claim.intent):
+        # Declared mode cannot downgrade a destructive intent to a
+        # non-blocking read claim.
+        claim.mode = "write"
+    _prefix, _sep, _rest = claim.resource.partition(":")
+    if not claim.resource or (_sep and not _rest):
+        log_audit_event(claim.agent_id, "claim_too_broad",
+                        f"Empty or owner-wide claim rejected: {claim.resource!r}",
+                        outcome="denied",
+                        details={"resource": claim.resource, "verdict": "claim_too_broad"})
+        raise HTTPException(status_code=400, detail={
+            "verdict": "claim_too_broad",
+            "message": "Claim a specific resource (e.g. repo:owner/name/path)."})
+    if not _sep and not _prefix:
+        raise HTTPException(status_code=400, detail="Resource must not be empty.")
     if claim.ttl_seconds < 10 or claim.ttl_seconds > 86400:
         raise HTTPException(status_code=400, detail="ttl_seconds must be between 10 and 86400.")
     if _is_root_claim(claim.resource) and claim.mode != "exclusive":
@@ -1138,6 +1256,7 @@ def release_claim(claim_id: str, agent_id: str, agent_secret: str = Security(age
 def list_claims(resource: str, admin_key: str = Depends(verify_admin)):
     """Active claims on a resource (admin/referee view)."""
     now = time.time()
+    resource = _normalize_resource(resource)
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -1232,13 +1351,6 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
                                 outcome="denied", scope=payload.get("scope"),
                                 details={"reason": "pop_stale", "jti": payload.get("jti")})
                 raise HTTPException(status_code=401, detail="Scopr Guard: Proof-of-possession signature stale.")
-            for key in [k for k, exp in _seen_pop_nonces.items() if exp < now_epoch]:
-                del _seen_pop_nonces[key]
-            if (agent_id, nonce) in _seen_pop_nonces:
-                log_audit_event(agent_id, "token_rejected", "Replayed proof-of-possession nonce.",
-                                outcome="denied", scope=payload.get("scope"),
-                                details={"reason": "pop_replay", "jti": payload.get("jti")})
-                raise HTTPException(status_code=401, detail="Scopr Guard: Proof-of-possession replay detected.")
             message = f"{request.method}\n{request.url.path}\n{payload['jti']}\n{ts}\n{nonce}".encode()
             try:
                 Ed25519PublicKey.from_public_bytes(base64.b64decode(agent["pop_public_key"])).verify(
@@ -1248,8 +1360,20 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
                                 outcome="denied", scope=payload.get("scope"),
                                 details={"reason": "pop_invalid", "jti": payload.get("jti")})
                 raise HTTPException(status_code=401, detail="Scopr Guard: Invalid proof-of-possession signature.")
-            _seen_pop_nonces[(agent_id, nonce)] = now_epoch + POP_MAX_SKEW_SECONDS
-
+            # Atomic check-and-record after verification: concurrent replays
+            # of the same valid proof cannot both pass, and an invalid
+            # signature never burns a legitimate nonce.
+            with _pop_nonce_lock:
+                for key in [k for k, exp in _seen_pop_nonces.items() if exp < now_epoch]:
+                    del _seen_pop_nonces[key]
+                replay = (agent_id, nonce) in _seen_pop_nonces
+                if not replay:
+                    _seen_pop_nonces[(agent_id, nonce)] = now_epoch + POP_MAX_SKEW_SECONDS
+            if replay:
+                log_audit_event(agent_id, "token_rejected", "Replayed proof-of-possession nonce.",
+                                outcome="denied", scope=payload.get("scope"),
+                                details={"reason": "pop_replay", "jti": payload.get("jti")})
+                raise HTTPException(status_code=401, detail="Scopr Guard: Proof-of-possession replay detected.")
         # Task contract: token is bound to one approved job with an action
         # budget. Each verified use spends one action; exhausted/expired/
         # revoked contracts stop the agent even if the token is unexpired.

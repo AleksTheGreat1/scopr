@@ -33,7 +33,7 @@ def _agent(agent_id):
     return r.json()["client_secret"]
 
 
-def _claim(agent_id, secret, resource="repo:backend", intent="migrate to Rust", mode="write"):
+def _claim(agent_id, secret, resource="repo:acme/backend/src", intent="migrate to Rust", mode="write"):
     return client.post("/claims", json={"agent_id": agent_id, "resource": resource,
                                         "intent": intent, "mode": mode},
                        headers={"X-Agent-Secret": secret})

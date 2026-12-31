@@ -127,6 +127,10 @@ class ScoprClient:
         endpoint: str,
         payload: Optional[dict] = None,
     ) -> dict:
+        if (not isinstance(endpoint, str) or not endpoint.startswith("/")
+                or endpoint.startswith("//") or "\\" in endpoint
+                or "://" in endpoint):
+            raise ValueError("endpoint must be a local path like '/resource/...'")
         token = self._cached_tokens.get((agent_id, scope))
         if not token:
             token = self.get_token(agent_id, scope)
