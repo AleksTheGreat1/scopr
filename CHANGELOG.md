@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — Suite v4 stage 2 (local, pending approval)
+## Suite v4.0 — 2027-01-01
 
 Rate limiting (per-agent/per-IP, strict auth-failure bucket, 429 with one
 audit event per window), PoP nonces moved to SQLite (multi-process replay
