@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — Suite v4 stage 2 (local, pending approval)
+
+Rate limiting (per-agent/per-IP, strict auth-failure bucket, 429 with one
+audit event per window), PoP nonces moved to SQLite (multi-process replay
+protection), HTTP probes pinned to the validated IP (DNS-rebinding TOCTOU
+closed, TLS SNI/cert against hostname), signed audit stream
+(SCOPR_AUDIT_SIGNING_KEY), dependency upper bounds. 64 tests.
+
 ## v0.3.14 — 2026-12-31
 
 Final update of 2026. Adversarial round 6: 35 new attacks + 4,300 fuzz

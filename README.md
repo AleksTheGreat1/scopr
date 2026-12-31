@@ -215,6 +215,22 @@ Every security decision — token issued, token denied, resource accessed, agent
 
 Secrets and tokens are never included. Set `SCOPR_AUDIT_STDOUT=false` to silence the stdout stream (SQLite logging continues).
 
+**Signed audit stream (Suite v4):** set `SCOPR_AUDIT_SIGNING_KEY` and every
+stdout line carries an HMAC-SHA256 `sig` over the canonical record. Tripwr
+with the same key quarantines forged/unsigned lines so a poisoned log cannot
+trigger auto-revocation. Unset keeps the unsigned stream (backward compatible).
+
+**Rate limiting (Suite v4):** per-agent + per-IP fixed-window limits on mint,
+claims, agent and verify endpoints (429 + `Retry-After`, one `rate_limited`
+audit event per window), with a much stricter bucket for authentication
+failures. Defaults allow legit claim load (~170/s across agents); override via
+`SCOPR_RATE_LIMIT_<BUCKET>_PER_AGENT_PER_MINUTE` / `_PER_IP_PER_MINUTE`.
+Counters are per-process, so multi-worker deployments multiply the effective
+limit by worker count. PoP nonces, by contrast, are stored in SQLite and hold
+across processes. HTTP probes resolve once, validate every address, and
+connect to the pinned IP (TLS SNI/certificate still checked against the
+hostname), closing the DNS-rebinding TOCTOU.
+
 ## Prompt-Injection Honeypot Demo
 
 `examples/prompt_injection_honeypot.py` runs a mock CRM agent provisioned with `crm:read` only. It encounters an indirect prompt injection in a customer note telling it to delete every record, attempts the out-of-scope `crm:delete`, and Scopr blocks it before the tool ever runs. The operator then revokes the agent live, and even its legitimate read access stops instantly:
@@ -333,7 +349,7 @@ scopr/
 * [ ] Agent-to-agent authorization
 * [ ] Cloud deployment support
 * [ ] PostgreSQL support
-* [ ] Rate limiting on token issuance and revocation endpoints
+* [x] Rate limiting (mint/claims/agent/verify + auth-failure bucket, Suite v4)
 * [ ] Web-based administration dashboard
 * [x] Framework examples (MCP guard, LangChain, OpenAI Agents, Claude tool use)
 * [x] Agent Referee: claims, contracts, done-verification, signed receipts (v0.3.3–v0.3.8)

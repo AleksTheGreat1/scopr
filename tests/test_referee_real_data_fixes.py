@@ -104,14 +104,16 @@ class RealDataFixes(unittest.TestCase):
                 return self
             def __exit__(self, *a):
                 return False
-        with patch.object(main, "_probe_open",
-                          return_value=FakeResp({"merged": True, "state": "closed"})):
+        with patch.object(main, "_probe_http",
+                          return_value=(200, _json.dumps(
+                              {"merged": True, "state": "closed"}).encode())):
             r = main._run_verification_check(
                 {"type": "github_pr", "repo": "o/r", "number": 7})
         self.assertTrue(r["passed"])
         self.assertEqual(r["observed"], "merged")
-        with patch.object(main, "_probe_open",
-                          return_value=FakeResp({"merged": False, "state": "closed"})):
+        with patch.object(main, "_probe_http",
+                          return_value=(200, _json.dumps(
+                              {"merged": False, "state": "closed"}).encode())):
             r = main._run_verification_check(
                 {"type": "github_pr", "repo": "o/r", "number": 8})
         self.assertFalse(r["passed"])

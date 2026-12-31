@@ -23,6 +23,8 @@ import urllib.parse
 import ipaddress
 import socket
 import threading
+import http.client
+import ssl
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 from dotenv import load_dotenv
@@ -45,16 +47,155 @@ if not JWT_SECRET or not ADMIN_KEY:
 admin_key_header = APIKeyHeader(name="X-Admin-Key", auto_error=True)
 agent_secret_header = APIKeyHeader(name="X-Agent-Secret", auto_error=True)
 
+# --- Rate limiting (Suite v4 stage 2) ---
+# Fixed-window counters, per process. Authenticated attempt limits are
+# deliberately generous (legit claim load ~170/s across agents must pass);
+# authentication *failures* get a much stricter bucket, which is what stops
+# credential guessing and unauthenticated audit flooding. A blocked caller
+# gets 429 and exactly one audit event per window per key, so the limiter
+# itself cannot be used to flood the audit log. Multi-process deployments
+# get the limit multiplied by worker count (documented residual).
+_RATE_LOCK = threading.Lock()
+_RATE_COUNTERS: dict = {}
+_RATE_DEFAULTS = {  # bucket: (per-agent/min, per-IP/min); 0 = no limit
+    "mint": (300, 6000),
+    "claims": (600, 12000),
+    "agent": (600, 12000),
+    "verify": (0, 12000),
+    "admin": (0, 600),
+    "auth_failure": (120, 300),
+}
 
-def verify_admin(api_key: str = Security(admin_key_header)):
+def _rate_limit(bucket, kind):
+    env = f"SCOPR_RATE_LIMIT_{bucket.upper()}_PER_{kind}_PER_MINUTE"
+    raw = os.getenv(env)
+    if raw is not None:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return _RATE_DEFAULTS[bucket][0 if kind == "AGENT" else 1]
+
+def _client_ip(request):
+    return request.client.host if request is not None and request.client else "unknown"
+
+def _rate_hit(bucket, key, limit, now=None):
+    """Record one hit; return (allowed, count). Fixed 60s windows."""
+    if limit <= 0:
+        return True, 0
+    now = time.time() if now is None else now
+    window = int(now // 60)
+    with _RATE_LOCK:
+        # Prune stale windows so attacker-chosen keys cannot grow memory.
+        if len(_RATE_COUNTERS) > 10000:
+            for k in [k for k, v in _RATE_COUNTERS.items() if v[0] < window]:
+                del _RATE_COUNTERS[k]
+        cur_window, count, audited = _RATE_COUNTERS.get((bucket, key), (window, 0, False))
+        if cur_window != window:
+            cur_window, count, audited = window, 0, False
+        count += 1
+        _RATE_COUNTERS[(bucket, key)] = (cur_window, count, audited)
+        return count <= limit, count
+
+def _rate_mark_audited(bucket, key):
+    with _RATE_LOCK:
+        entry = _RATE_COUNTERS.get((bucket, key))
+        if entry and not entry[2]:
+            _RATE_COUNTERS[(bucket, key)] = (entry[0], entry[1], True)
+            return True
+    return False
+
+def check_rate_limit(request, bucket, agent_id=None):
+    """Raise 429 (with one audit event per window) when over limit."""
+    if os.getenv("SCOPR_RATE_LIMIT_ENABLED", "true").lower() in ("0", "false", "no"):
+        return
+    ip = _client_ip(request)
+    checks = []
+    if agent_id:
+        checks.append((f"agent:{str(agent_id)[:128]}",
+                       _rate_limit(bucket, "AGENT")))
+    checks.append((f"ip:{ip}", _rate_limit(bucket, "IP")))
+    for key, limit in checks:
+        allowed, count = _rate_hit(bucket, key, limit)
+        if not allowed:
+            if _rate_mark_audited(bucket, key):
+                log_audit_event(
+                    str(agent_id or "unknown")[:128], "rate_limited",
+                    f"Rate limit exceeded for {bucket}.",
+                    outcome="denied",
+                    details={"reason": "rate_limited", "bucket": bucket,
+                             "key": key, "limit_per_minute": limit,
+                             "count": count, "ip": ip})
+            raise HTTPException(
+                status_code=429,
+                detail={"verdict": "rate_limited", "bucket": bucket,
+                        "message": "Too many requests. Retry after the "
+                                   "current minute window."},
+                headers={"Retry-After": str(60 - int(time.time()) % 60)})
+
+def record_auth_failure(request, agent_id=None):
+    """Count a failed authentication; 429 once failures flood.
+
+    The failure that crosses the limit still returns its normal auth
+    error; subsequent attempts are stopped by check_auth_failures().
+    One audit event per window per key.
+    """
+    if os.getenv("SCOPR_RATE_LIMIT_ENABLED", "true").lower() in ("0", "false", "no"):
+        return
+    ip = _client_ip(request)
+    keys = [(f"ip:{ip}", _rate_limit("auth_failure", "IP"))]
+    if agent_id:
+        keys.append((f"agent:{str(agent_id)[:128]}",
+                     _rate_limit("auth_failure", "AGENT")))
+    for key, limit in keys:
+        allowed, count = _rate_hit("auth_failure", key, limit)
+        if not allowed and _rate_mark_audited("auth_failure", key):
+            log_audit_event(
+                str(agent_id or "unknown")[:128], "rate_limited",
+                "Authentication failure flood blocked.",
+                outcome="denied",
+                details={"reason": "rate_limited", "bucket": "auth_failure",
+                         "key": key, "limit_per_minute": limit,
+                         "count": count, "ip": ip})
+
+def check_auth_failures(request, agent_id=None):
+    """429 before doing auth work if this caller is already flooding."""
+    if os.getenv("SCOPR_RATE_LIMIT_ENABLED", "true").lower() in ("0", "false", "no"):
+        return
+    ip = _client_ip(request)
+    keys = [(f"ip:{ip}", _rate_limit("auth_failure", "IP"))]
+    if agent_id:
+        keys.append((f"agent:{str(agent_id)[:128]}",
+                     _rate_limit("auth_failure", "AGENT")))
+    now = time.time(); window = int(now // 60)
+    with _RATE_LOCK:
+        for key, limit in keys:
+            if limit <= 0:
+                continue
+            cur_window, count, _a = _RATE_COUNTERS.get(
+                ("auth_failure", key), (window, 0, False))
+            if cur_window == window and count > limit:
+                raise HTTPException(
+                    status_code=429,
+                    detail={"verdict": "rate_limited",
+                            "bucket": "auth_failure",
+                            "message": "Too many failed authentication "
+                                       "attempts. Retry later."},
+                    headers={"Retry-After": str(60 - int(now) % 60)})
+
+
+def verify_admin(request: Request, api_key: str = Security(admin_key_header)):
     """Admin key: provisioning, scope grants, rotation, revocation only.
 
     Since v0.3.0 the admin key can no longer mint tokens. Minting requires
     the individual agent's own secret, so compromising one agent process
     cannot mint tokens for any other agent.
     """
+    check_auth_failures(request)
+    check_rate_limit(request, "admin")
     if not hmac.compare_digest(api_key.encode("utf-8", "replace"),
                                ADMIN_KEY.encode()):
+        record_auth_failure(request)
         raise HTTPException(status_code=403, detail="Unauthorized: Invalid Admin Key")
     return api_key
 
@@ -82,10 +223,8 @@ def pop_thumbprint(public_key_b64: str) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-# Seen proof nonces: (agent_id, nonce) -> expiry epoch. Prevents replaying
-# the same signed proof inside its freshness window.
-_seen_pop_nonces: dict = {}
-_pop_nonce_lock = threading.Lock()
+# Seen proof nonces live in SQLite (pop_nonces table) so replay protection
+# holds across worker processes, not just within one process's memory.
 POP_MAX_SKEW_SECONDS = 60
 
 
@@ -165,6 +304,16 @@ def init_db():
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_claims_active_resource"
                      " ON resource_claims(status, resource)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pop_nonces (
+                agent_id TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                PRIMARY KEY (agent_id, nonce)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pop_nonces_expiry"
+                     " ON pop_nonces(expires_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_claims_agent"
                      " ON resource_claims(agent_id, status)")
         conn.execute("""
@@ -250,6 +399,18 @@ def log_audit_event(
         "description": description,
         "details": details or {},
     }
+    # Signed audit stream (Suite v4): when SCOPR_AUDIT_SIGNING_KEY is set,
+    # each stdout JSON line carries an HMAC-SHA256 signature over the
+    # canonical record (sig/sig_alg excluded). Tripwr with the same key
+    # rejects forged/unsigned lines, so a poisoned log cannot trigger
+    # auto-revocation. Unset = unsigned stream (backward compatible).
+    signing_key = os.getenv("SCOPR_AUDIT_SIGNING_KEY")
+    if signing_key:
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=False).encode("utf-8")
+        record = {**record, "sig_alg": "hmac-sha256",
+                  "sig": hmac.new(signing_key.encode("utf-8"), canonical,
+                                  hashlib.sha256).hexdigest()}
     if os.getenv("SCOPR_AUDIT_STDOUT", "true").lower() not in ("0", "false", "no"):
         print(json.dumps(record, separators=(",", ":")), flush=True)
     try:
@@ -507,6 +668,7 @@ def reactivate_agent(agent_id: str, admin_key: str = Depends(verify_admin)):
 
 @app.post("/oauth/token")
 def generate_agent_token(
+    request: Request,
     agent_id: str,
     requested_scope: str,
     expires_in_minutes: int = 15,
@@ -518,6 +680,8 @@ def generate_agent_token(
     The global admin key deliberately cannot mint tokens: each agent can
     only ever authenticate as itself.
     """
+    check_auth_failures(request, agent_id)
+    check_rate_limit(request, "mint", agent_id)
     if expires_in_minutes > 60 or expires_in_minutes < 1:
         log_audit_event(
             agent_id, "token_denied", "Token lifetime outside 1-60 minutes.",
@@ -538,6 +702,7 @@ def generate_agent_token(
         secret_ok = hmac.compare_digest(hash_agent_secret(agent_secret), stored_hash)
 
         if not agent or not secret_ok:
+            record_auth_failure(request, agent_id)
             log_audit_event(
                 agent_id, "token_denied", "Invalid agent credentials.",
                 outcome="denied", scope=requested_scope,
@@ -761,6 +926,83 @@ def _probe_open(req, timeout=5):
     return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """TLS to a pinned IP, but SNI + certificate verification against the
+    original hostname, so pinning does not weaken TLS identity checks."""
+    def __init__(self, ip, port, hostname, timeout=5):
+        super().__init__(ip, port, timeout=timeout,
+                         context=ssl.create_default_context())
+        self._pinned_hostname = hostname
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(
+            sock, server_hostname=self._pinned_hostname)
+
+
+def _resolve_probe_host(hostname, port):
+    """Resolve once, validate every address, return the pinned IP.
+
+    DNS-rebinding TOCTOU fix: the old flow resolved to check, then let
+    urllib resolve again to connect, so a rebinding attacker could answer
+    public first and private second. Now the checked address is the
+    connected address. Residual: none for rebinding; a hostname whose DNS
+    legitimately rotates between probes simply re-resolves next probe.
+    """
+    infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
+    ips = []
+    for info in infos:
+        ip = info[4][0]
+        if ip not in ips:
+            ips.append(ip)
+    if not ips:
+        raise OSError(f"probe host {hostname!r} did not resolve")
+    if os.getenv("SCOPR_ALLOW_PRIVATE_PROBES", "").lower() not in ("1", "true"):
+        for ip_text in ips:
+            ip = ipaddress.ip_address(ip_text)
+            if ip.is_private or ip.is_loopback or ip.is_link_local \
+                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+                raise PermissionError(
+                    "blocked: probe resolves to non-public address")
+    return ips[0]
+
+
+def _probe_http(url, headers=None, timeout=5):
+    """GET a probe URL via its pinned IP. Returns (status, body_bytes).
+
+    Redirects are never followed (3xx is returned as-is). Credentials in
+    the URL are rejected so they cannot leak into Host/logs.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("blocked: non-http(s) probe URL")
+    if parsed.username or parsed.password:
+        raise ValueError("blocked: probe URL must not contain credentials")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    ip = _resolve_probe_host(parsed.hostname, port)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    host_header = parsed.hostname
+    if ":" in host_header and not host_header.startswith("["):
+        host_header = f"[{host_header}]"
+    if parsed.port:
+        host_header += f":{parsed.port}"
+    hdrs = {"Host": host_header, "Connection": "close",
+            "User-Agent": "scopr-referee", **(headers or {})}
+    if parsed.scheme == "https":
+        conn = _PinnedHTTPSConnection(ip, port, parsed.hostname, timeout)
+    else:
+        conn = http.client.HTTPConnection(ip, port, timeout=timeout)
+    try:
+        conn.request("GET", path, headers=hdrs)
+        resp = conn.getresponse()
+        body = resp.read(1048576 + 1)
+        return resp.status, body
+    finally:
+        conn.close()
+
+
 def _run_verification_check(check: dict) -> dict:
     """Referee probe: independently read reality, never trust the agent.
 
@@ -788,26 +1030,14 @@ def _run_verification_check(check: dict) -> dict:
             return {**check, "passed": ok,
                     "observed": "contains expected text" if ok else "expected text not found"}
         if kind == "http_status":
-            parsed = urllib.parse.urlparse(str(check["url"]))
-            if parsed.scheme not in ("http", "https") or not parsed.hostname:
-                return {**check, "passed": False, "observed": "blocked: non-http(s) probe URL"}
-            if os.getenv("SCOPR_ALLOW_PRIVATE_PROBES", "").lower() not in ("1", "true"):
-                try:
-                    infos = socket.getaddrinfo(parsed.hostname, None)
-                except Exception:
-                    infos = []
-                for info in infos:
-                    ip = ipaddress.ip_address(info[4][0])
-                    if ip.is_private or ip.is_loopback or ip.is_link_local \
-                            or ip.is_reserved or ip.is_multicast:
-                        return {**check, "passed": False,
-                                "observed": "blocked: probe resolves to non-public address"}
-            req = urllib.request.Request(check["url"], method="GET")
             try:
-                with _probe_open(req, timeout=5) as resp:
-                    status = resp.status
-            except urllib.error.HTTPError as exc:
-                status = exc.code
+                status, _body = _probe_http(str(check["url"]), timeout=5)
+            except PermissionError:
+                return {**check, "passed": False,
+                        "observed": "blocked: probe resolves to non-public address"}
+            except ValueError:
+                return {**check, "passed": False,
+                        "observed": "blocked: non-http(s) probe URL"}
             return {**check, "passed": status == check.get("equals", 200),
                     "observed": f"HTTP {status}"}
         if kind == "github_pr":
@@ -818,9 +1048,8 @@ def _run_verification_check(check: dict) -> dict:
             token = os.environ.get("GITHUB_TOKEN")
             if token:
                 headers["Authorization"] = f"Bearer {token}"
-            req = urllib.request.Request(url, headers=headers, method="GET")
-            with _probe_open(req, timeout=5) as resp:
-                pr = json.loads(resp.read().decode())
+            _status, body = _probe_http(url, headers=headers, timeout=5)
+            pr = json.loads(body.decode())
             merged = bool(pr.get("merged"))
             state = pr.get("state")
             observed = "merged" if merged else f"{state}, not merged"
@@ -831,7 +1060,7 @@ def _run_verification_check(check: dict) -> dict:
 
 
 @app.post("/contracts/{contract_id}/done-claim")
-def done_claim(contract_id: str, agent_id: str,
+def done_claim(request: Request, contract_id: str, agent_id: str,
                agent_secret: str = Security(agent_secret_header)):
     """Agent Referee step 3: agent claims "done"; referee verifies reality.
 
@@ -839,12 +1068,15 @@ def done_claim(contract_id: str, agent_id: str,
     VERIFIED / PARTIAL / FALSE. A false claim is audit-logged for
     Tripwr. The agent's word alone never completes a contract.
     """
+    check_auth_failures(request, agent_id)
+    check_rate_limit(request, "agent", agent_id)
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT client_secret_hash, status FROM agents WHERE agent_id = ?", (agent_id,))
         agent = cursor.fetchone()
         stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
         if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
+            record_auth_failure(request, agent_id)
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
@@ -1129,7 +1361,7 @@ def _claims_conflict(new_mode: str, existing_mode: str) -> bool:
 
 
 @app.post("/claims", status_code=201)
-def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_header)):
+def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Security(agent_secret_header)):
     """Agent Referee step 1: claim a resource with a declared intent.
 
     If another agent already holds a conflicting claim, the referee returns
@@ -1137,6 +1369,8 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
     the resource. Claims expire (TTL) so a crashed agent cannot hold a
     resource forever.
     """
+    check_auth_failures(request, claim.agent_id)
+    check_rate_limit(request, "claims", claim.agent_id)
     claim.resource = _normalize_resource(claim.resource)
     if claim.mode is None:
         claim.mode = _infer_mode(claim.intent)
@@ -1174,6 +1408,7 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
         agent = cursor.fetchone()
         stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
         if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
+            record_auth_failure(request, claim.agent_id)
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
@@ -1267,10 +1502,12 @@ def create_claim(claim: ClaimCreate, agent_secret: str = Security(agent_secret_h
 
 
 @app.post("/claims/{claim_id}/heartbeat")
-def claim_heartbeat(claim_id: str, agent_id: str, ttl_seconds: int = 900,
+def claim_heartbeat(request: Request, claim_id: str, agent_id: str, ttl_seconds: int = 900,
                     agent_secret: str = Security(agent_secret_header)):
     """Renew a claim while the agent is alive. No heartbeat = claim lapses
     at expiry, so a crashed/long session cannot hold a resource forever."""
+    check_auth_failures(request, agent_id)
+    check_rate_limit(request, "agent", agent_id)
     if ttl_seconds < 10 or ttl_seconds > 86400:
         raise HTTPException(status_code=400, detail="ttl_seconds must be between 10 and 86400.")
     now = time.time()
@@ -1280,6 +1517,7 @@ def claim_heartbeat(claim_id: str, agent_id: str, ttl_seconds: int = 900,
         agent = cursor.fetchone()
         stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
         if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
+            record_auth_failure(request, agent_id)
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
@@ -1294,14 +1532,17 @@ def claim_heartbeat(claim_id: str, agent_id: str, ttl_seconds: int = 900,
 
 
 @app.post("/claims/{claim_id}/release")
-def release_claim(claim_id: str, agent_id: str, agent_secret: str = Security(agent_secret_header)):
+def release_claim(request: Request, claim_id: str, agent_id: str, agent_secret: str = Security(agent_secret_header)):
     """Release a claim early (only the owning agent, with its own secret)."""
+    check_auth_failures(request, agent_id)
+    check_rate_limit(request, "agent", agent_id)
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT client_secret_hash, status FROM agents WHERE agent_id = ?", (agent_id,))
         agent = cursor.fetchone()
         stored = agent["client_secret_hash"] if agent and agent["client_secret_hash"] else _DUMMY_SECRET_HASH
         if not agent or not hmac.compare_digest(hash_agent_secret(agent_secret), stored):
+            record_auth_failure(request, agent_id)
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
@@ -1352,6 +1593,8 @@ def revoke_agent(agent_id: str, admin_key: str = Depends(verify_admin)):
 
 
 def verify_active_token(request: Request, credentials: HTTPAuthorizationCredentials = Depends(security)):
+    check_auth_failures(request)
+    check_rate_limit(request, "verify")
     token = credentials.credentials
     try:
         payload = jwt.decode(
@@ -1424,15 +1667,24 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
                                 outcome="denied", scope=payload.get("scope"),
                                 details={"reason": "pop_invalid", "jti": payload.get("jti")})
                 raise HTTPException(status_code=401, detail="Scopr Guard: Invalid proof-of-possession signature.")
-            # Atomic check-and-record after verification: concurrent replays
-            # of the same valid proof cannot both pass, and an invalid
-            # signature never burns a legitimate nonce.
-            with _pop_nonce_lock:
-                for key in [k for k, exp in _seen_pop_nonces.items() if exp < now_epoch]:
-                    del _seen_pop_nonces[key]
-                replay = (agent_id, nonce) in _seen_pop_nonces
-                if not replay:
-                    _seen_pop_nonces[(agent_id, nonce)] = now_epoch + POP_MAX_SKEW_SECONDS
+            # Atomic check-and-record in SQLite after verification:
+            # concurrent replays (including in other worker processes)
+            # cannot both pass, and an invalid signature never burns a
+            # legitimate nonce. Expiry covers the proof's full freshness
+            # window (ts may be up to POP_MAX_SKEW_SECONDS in the future).
+            replay = False
+            with get_db() as conn:
+                conn.execute("DELETE FROM pop_nonces WHERE expires_at < ?",
+                             (now_epoch,))
+                try:
+                    conn.execute(
+                        "INSERT INTO pop_nonces (agent_id, nonce, expires_at)"
+                        " VALUES (?, ?, ?)",
+                        (agent_id, nonce, ts + POP_MAX_SKEW_SECONDS))
+                    conn.commit()
+                except sqlite3.IntegrityError:
+                    conn.rollback()
+                    replay = True
             if replay:
                 log_audit_event(agent_id, "token_rejected", "Replayed proof-of-possession nonce.",
                                 outcome="denied", scope=payload.get("scope"),
@@ -1480,12 +1732,14 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
     except HTTPException:
         raise
     except jwt.ExpiredSignatureError:
+        record_auth_failure(request)
         log_audit_event(
             "unknown", "token_rejected", "Expired token presented.",
             outcome="denied", details={"reason": "token_expired"},
         )
         raise HTTPException(status_code=401, detail="Token has expired.")
     except jwt.InvalidTokenError as e:
+        record_auth_failure(request)
         log_audit_event(
             "unknown", "token_rejected", "Invalid token presented.",
             outcome="denied", details={"reason": "invalid_token"},

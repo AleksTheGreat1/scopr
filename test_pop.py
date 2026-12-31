@@ -27,7 +27,9 @@ def _fresh_tables():
         conn.execute("DELETE FROM agent_scopes")
         conn.execute("DELETE FROM agents WHERE agent_id IN ('pop_agent','legacy_agent','sdk_agent')")
         conn.commit()
-    main._seen_pop_nonces.clear()
+    with main.get_db() as conn:
+        conn.execute("DELETE FROM pop_nonces")
+        conn.commit()
     yield
 ADMIN = {"X-Admin-Key": main.ADMIN_KEY}
 
