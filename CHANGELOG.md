@@ -1,5 +1,10 @@
 # Changelog
 
+## Suite v4.7 — 2027-01-02
+
+Witnesr key rotation + external tip anchoring (rollback detection),
+Tripwr Witnesr chain-break signals, framing-safe. 431->483 tests.
+
 ## Suite v4.6 — 2027-01-02
 
 FP calibration 0.63%->0.045%, low-and-slow colluding detection,
