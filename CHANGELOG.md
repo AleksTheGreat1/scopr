@@ -1,5 +1,13 @@
 # Changelog
 
+## Suite v4.3 — 2027-01-01
+
+20-minute adversarial marathon: Witnesr total-forgery (zero key)
+closed, pack v3 signed digest; Scopr intent/path canonicalisation,
+body cap, rate-limiter fail-open, SDK redirect secret leak, weak-key
+startup refusal; Tripwr out-of-order evasion, identity normalisation,
+stale-event revoke. 141->221 tests.
+
 ## Suite v4.2 — 2027-01-01
 
 Full-suite adversarial test (round 8): framing variants closed

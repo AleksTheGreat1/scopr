@@ -117,6 +117,10 @@ def test_sdk_signs_proof_automatically():
     created = _provision("sdk_agent", pub)
     sdk = ScoprClient(base_url="http://testserver", agent_secret=created["client_secret"],
                       pop_private_key=priv)
-    sdk.session = client  # TestClient speaks requests-like API for our calls
+    # TestClient speaks requests-like API; strip requests-only kwargs.
+    sdk.session = __import__('types').SimpleNamespace(
+        post=lambda url, **kw: client.post(url, **{
+            k: v for k, v in kw.items()
+            if k not in ('timeout', 'allow_redirects')}))
     token = sdk.get_token("sdk_agent", "crm:read")
     assert sdk.verify_token(token)["pop_verified"] is True

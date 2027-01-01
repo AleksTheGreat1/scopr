@@ -7,7 +7,7 @@ from unittest.mock import patch
 import json as _json
 
 os.environ.setdefault("SCOPR_JWT_SECRET", "test_jwt_secret_long_enough_for_hs256_123456")
-os.environ.setdefault("SCOPR_ADMIN_KEY", "test_admin_key")
+os.environ.setdefault("SCOPR_ADMIN_KEY", "test_admin_key_long_enough_123456")
 os.environ.setdefault("SCOPR_AUDIT_STDOUT", "false")
 
 from fastapi.testclient import TestClient

@@ -33,6 +33,11 @@ def generate_pop_keypair():
 class ScoprClient:
     """Client for one agent identity.
 
+    Marathon 2027: every request sets allow_redirects=False. requests
+    strips Authorization on cross-host redirects but not custom
+    X-Agent-Secret / X-Admin-Key headers, so a redirecting (or
+    compromised/MITM'd) endpoint could harvest those secrets.
+
     Since v0.3.0 the SDK authenticates with the agent's own secret
     (``agent_secret``), issued once at provisioning. It deliberately never
     holds the global admin key: a compromised agent process can only ever
@@ -81,7 +86,7 @@ class ScoprClient:
                 **({"contract_id": contract_id} if contract_id else {}),
             },
             headers={"X-Agent-Secret": self.agent_secret},
-            timeout=self.timeout,
+            timeout=self.timeout, allow_redirects=False,
         )
 
         if response.status_code != 200:
@@ -114,7 +119,7 @@ class ScoprClient:
         response = self.session.post(
             f"{self.base_url}/oauth/verify",
             headers=headers,
-            timeout=self.timeout,
+            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code != 200:
             raise PermissionError(f"Scopr Verification Failed: {self._detail(response)}")
@@ -132,11 +137,15 @@ class ScoprClient:
         # go to the exact local path the caller named — "/../agents/…",
         # "/%2e%2e/…" or "/oauth/verify?agent_id=…" are not that path.
         from urllib.parse import unquote as _unquote
+        _decoded = _unquote(endpoint) if isinstance(endpoint, str) else ""
         if (not isinstance(endpoint, str) or not endpoint.startswith("/")
                 or endpoint.startswith("//") or "\\" in endpoint
                 or "://" in endpoint or "?" in endpoint or "#" in endpoint
-                or any(ch.isspace() or ord(ch) < 32 for ch in endpoint)
-                or ".." in _unquote(endpoint).split("/")):
+                or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+                       for ch in endpoint)
+                or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+                       or ch == "\\" for ch in _decoded)
+                or ".." in _decoded.split("/")):
             raise ValueError("endpoint must be a local path like '/resource/...'")
         token = self._cached_tokens.get((agent_id, scope))
         if not token:
@@ -145,12 +154,12 @@ class ScoprClient:
         headers = {"Authorization": f"Bearer {token}", **self._pop_headers("POST", endpoint, token)}
         url = f"{self.base_url}{endpoint}"
 
-        res = self.session.post(url, headers=headers, json=payload or {}, timeout=self.timeout)
+        res = self.session.post(url, headers=headers, json=payload or {}, timeout=self.timeout, allow_redirects=False)
 
         if res.status_code == 401:
             token = self.get_token(agent_id, scope)
             headers = {"Authorization": f"Bearer {token}", **self._pop_headers("POST", endpoint, token)}
-            res = self.session.post(url, headers=headers, json=payload or {}, timeout=self.timeout)
+            res = self.session.post(url, headers=headers, json=payload or {}, timeout=self.timeout, allow_redirects=False)
 
         if res.status_code != 200:
             raise RuntimeError(f"Action blocked by Scopr policy: {res.text}")
@@ -202,7 +211,7 @@ class ScoprClient:
             json={"agent_id": agent_id, "resource": resource, "intent": intent,
                   "mode": mode, "ttl_seconds": ttl_seconds},
             headers={"X-Agent-Secret": self.agent_secret},
-            timeout=self.timeout,
+            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code == 409:
             raise PermissionError(f"Referee verdict stop_and_ask: {self._detail(response)}")
@@ -215,7 +224,7 @@ class ScoprClient:
             f"{self.base_url}/claims/{_quote(claim_id, safe='')}/release",
             params={"agent_id": agent_id},
             headers={"X-Agent-Secret": self.agent_secret},
-            timeout=self.timeout,
+            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code != 200:
             raise RuntimeError(f"Scopr claim release failed: {self._detail(response)}")
@@ -228,7 +237,7 @@ class ScoprClient:
             f"{self.base_url}/claims/{_quote(claim_id, safe='')}/heartbeat",
             params={"agent_id": agent_id, "ttl_seconds": ttl_seconds},
             headers={"X-Agent-Secret": self.agent_secret},
-            timeout=self.timeout,
+            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code != 200:
             raise RuntimeError(f"Scopr heartbeat failed: {self._detail(response)}")
@@ -258,7 +267,7 @@ class ScoprClient:
             json={"agent_id": agent_id, "intent": intent, "scopes": scopes,
                   "limits": limits or {}, "max_actions": max_actions,
                   "ttl_seconds": ttl_seconds},
-            headers={"X-Admin-Key": admin_key}, timeout=self.timeout)
+            headers={"X-Admin-Key": admin_key}, timeout=self.timeout, allow_redirects=False)
         if response.status_code != 201:
             raise RuntimeError(f"Scopr contract failed: {self._detail(response)}")
         return response.json()
@@ -268,7 +277,7 @@ class ScoprClient:
         response = self.session.post(
             f"{self.base_url}/contracts/{_quote(contract_id, safe='')}/done-claim",
             params={"agent_id": agent_id},
-            headers={"X-Agent-Secret": self.agent_secret}, timeout=self.timeout)
+            headers={"X-Agent-Secret": self.agent_secret}, timeout=self.timeout, allow_redirects=False)
         if response.status_code != 200:
             raise RuntimeError(f"Scopr done-claim failed: {self._detail(response)}")
         return response.json()
@@ -278,15 +287,16 @@ class ScoprClient:
     def health(self) -> dict:
         """Server liveness and version."""
         response = self.session.get(f"{self.base_url}/health",
-                                    timeout=self.timeout)
-        response.raise_for_status()
+                                    timeout=self.timeout, allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(f"Scopr health check failed: HTTP {response.status_code}")
         return response.json()
 
     def get_agent_status(self, admin_key: str, agent_id: str) -> dict:
         """Admin: agent status and granted scopes (no secret material)."""
         response = self.session.get(
             f"{self.base_url}/agents/{_quote(agent_id, safe='')}",
-            headers={"X-Admin-Key": admin_key}, timeout=self.timeout)
+            headers={"X-Admin-Key": admin_key}, timeout=self.timeout, allow_redirects=False)
         if response.status_code != 200:
             raise RuntimeError(
                 f"Failed to fetch agent status: {self._detail(response)}")
@@ -298,7 +308,7 @@ class ScoprClient:
             f"{self.base_url}/agents",
             json={"agent_id": agent_id, "owner_id": owner_id, "scopes": list(scopes or []), "pop_public_key": pop_public_key},
             headers={"X-Admin-Key": admin_key},
-            timeout=self.timeout,
+            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code != 201:
             raise RuntimeError(f"Scopr provisioning failed: {self._detail(response)}")
@@ -313,7 +323,7 @@ class ScoprClient:
             f"{self.base_url}/agents/{_quote(agent_id, safe='')}/pop-key",
             json={"public_key": public_key},
             headers={"X-Admin-Key": admin_key},
-            timeout=self.timeout,
+            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code != 200:
             raise RuntimeError(f"Scopr PoP key registration failed: {self._detail(response)}")
@@ -323,7 +333,7 @@ class ScoprClient:
         response = self.session.post(
             f"{self.base_url}/agents/{_quote(agent_id, safe='')}/rotate-secret",
             headers={"X-Admin-Key": admin_key},
-            timeout=self.timeout,
+            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code != 200:
             raise RuntimeError(f"Scopr secret rotation failed: {self._detail(response)}")
@@ -333,7 +343,7 @@ class ScoprClient:
         response = self.session.post(
             f"{self.base_url}/agents/{_quote(agent_id, safe='')}/reactivate",
             headers={"X-Admin-Key": admin_key},
-            timeout=self.timeout,
+            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code != 200:
             raise RuntimeError(f"Scopr reactivation failed: {self._detail(response)}")
@@ -344,7 +354,7 @@ class ScoprClient:
         response = self.session.post(
             f"{self.base_url}/agents/{_quote(agent_id, safe='')}/revoke",
             headers={"X-Admin-Key": admin_key},
-            timeout=self.timeout,
+            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code != 200:
             raise RuntimeError(f"Scopr revocation failed: {self._detail(response)}")

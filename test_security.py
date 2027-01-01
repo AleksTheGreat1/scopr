@@ -221,7 +221,7 @@ def test_token_resurrection_blocked():
 def test_sdk_runtime_guard_injection(monkeypatch):
     sdk = ScoprClient(agent_secret=AGENT_A_SECRET)
     # Reroute SDK HTTP calls through TestClient
-    monkeypatch.setattr(sdk.session, "post", lambda url, **kwargs: client.post(url.replace("http://127.0.0.1:8000", ""), **{k: v for k, v in kwargs.items() if k != 'timeout'}))
+    monkeypatch.setattr(sdk.session, "post", lambda url, **kwargs: client.post(url.replace("http://127.0.0.1:8000", ""), **{k: v for k, v in kwargs.items() if k not in ('timeout', 'allow_redirects')}))
     
     called = {}
 
