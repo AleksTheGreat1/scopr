@@ -1,5 +1,14 @@
 # Changelog
 
+## Suite v4.2 — 2027-01-01
+
+Full-suite adversarial test (round 8): framing variants closed
+(stolen/obsolete token, historic-log replay), Witnesr pack metadata
+signed, idempotency collision, conflict-response redaction, claim
+squat cap. 24 attacks, 19 vulnerabilities, 24/24 repelled.
+Replay extended: 15,406 edit sessions, 98.39% granted, 62 stops.
+141 tests across suite.
+
 ## Suite v4.1 — 2027-01-01
 
 Adversarial round 7: unauthenticated victim framing/lockout fixed

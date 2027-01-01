@@ -409,6 +409,11 @@ def init_db():
         _ensure_column(conn, "audit_logs", "scope", "TEXT")
         _ensure_column(conn, "audit_logs", "details", "TEXT")
         conn.commit()
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.chmod(DB_FILE + suffix, 0o600)
+        except OSError:
+            pass
 
 
 init_db()
@@ -781,7 +786,7 @@ def generate_agent_token(
             log_audit_event(
                 agent_id, "token_denied", "Agent is revoked.",
                 outcome="denied", scope=requested_scope,
-                details={"reason": "agent_revoked"},
+                details={"reason": "agent_revoked", "authenticated": True},
             )
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
 
@@ -790,7 +795,7 @@ def generate_agent_token(
             log_audit_event(
                 agent_id, "token_denied", f"Scope '{requested_scope}' not authorized for this agent.",
                 outcome="denied", scope=requested_scope,
-                details={"reason": "scope_not_authorized"},
+                details={"reason": "scope_not_authorized", "authenticated": True},
             )
             raise HTTPException(status_code=403, detail=f"Scope '{requested_scope}' not authorized.")
 
@@ -1122,15 +1127,18 @@ def _run_verification_check(check: dict) -> dict:
             # Round 7: only regular files. Opening a FIFO/device blocks
             # the done-claim worker until a writer appears (forever).
             try:
-                mode_bits = os.stat(check["path"]).st_mode
+                # O_NONBLOCK + fstat on the opened fd: stat-then-open
+                # could be swapped for a FIFO between check and open.
+                fd = os.open(check["path"], os.O_RDONLY | os.O_NONBLOCK)
             except OSError:
                 return {**check, "passed": False, "observed": "missing"}
-            if not _stat.S_ISREG(mode_bits):
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
                 return {**check, "passed": False,
                         "observed": "not a regular file"}
             needle = str(check["contains"])
             ok = False
-            with open(check["path"], encoding="utf-8", errors="replace") as fh:
+            with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
                 tail = ""
                 for _ in range(64):  # cap probe read at ~4MB
                     chunk = fh.read(65536)
@@ -1327,9 +1335,13 @@ def contract_receipt(contract_id: str, admin_key: str = Depends(verify_admin)):
         "max_actions": contract["max_actions"],
     }
     canonical = json.dumps(receipt, sort_keys=True, default=str)
+    # Derived subkey: receipt signing must not share the raw JWT secret
+    # (key separation; a receipt oracle is not a token-signing oracle).
+    receipt_key = hmac.new(JWT_SECRET.encode(), b"scopr-receipt-v2",
+                           hashlib.sha256).digest()
     receipt["signature"] = hmac.new(
-        JWT_SECRET.encode(), canonical.encode(), hashlib.sha256).hexdigest()
-    receipt["signature_scheme"] = "HMAC-SHA256 over canonical JSON (signature field excluded)"
+        receipt_key, canonical.encode(), hashlib.sha256).hexdigest()
+    receipt["signature_scheme"] = "HMAC-SHA256 v2 derived-key over canonical JSON (signature field excluded)"
     return receipt
 
 
@@ -1338,12 +1350,17 @@ def verify_receipt(receipt: dict, admin_key: str = Depends(verify_admin)):
     """Check a receipt has not been edited since issue."""
     signature = receipt.pop("signature", None)
     scheme = receipt.pop("signature_scheme", None)
-    if scheme != "HMAC-SHA256 over canonical JSON (signature field excluded)":
+    if scheme == "HMAC-SHA256 v2 derived-key over canonical JSON (signature field excluded)":
+        key = hmac.new(JWT_SECRET.encode(), b"scopr-receipt-v2",
+                       hashlib.sha256).digest()
+    elif scheme == "HMAC-SHA256 over canonical JSON (signature field excluded)":
+        key = JWT_SECRET.encode()  # legacy v1 receipts still verify
+    else:
         return {"valid": False, "reason": "unknown signature scheme"}
     if not signature or not isinstance(signature, str):
         return {"valid": False, "reason": "missing signature"}
     canonical = json.dumps(receipt, sort_keys=True, default=str)
-    expected = hmac.new(JWT_SECRET.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    expected = hmac.new(key, canonical.encode(), hashlib.sha256).hexdigest()
     return {"valid": hmac.compare_digest(signature.encode("utf-8", "replace"),
                                          expected.encode())}
 
@@ -1621,7 +1638,12 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
                 "verdict": "stop_and_ask",
                 "resource": claim.resource,
                 "message": "Another agent holds a conflicting claim. Stop and ask a human which job wins.",
-                "conflicts": conflicts,
+                # Redacted: another owner's intent/claim_id is their
+                # private job detail, not needed to stop and ask.
+                "conflicts": [{"agent_id": c["agent_id"],
+                               "resource": c["resource"], "mode": c["mode"],
+                               "expires_at": c["expires_at"]}
+                              for c in conflicts],
             })
         active_count = cursor.execute(
             "SELECT COUNT(*) FROM resource_claims WHERE agent_id = ?"
@@ -1680,10 +1702,14 @@ def claim_heartbeat(request: Request, claim_id: str, agent_id: str, ttl_seconds:
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
         check_rate_limit(request, "agent", agent_id, include_ip=False)
+        # Heartbeat renews a live claim, not forever: total lifetime is
+        # capped at 7 days from creation so an exclusive/root claim
+        # cannot be squatted indefinitely by a looping agent.
         cursor.execute(
-            "UPDATE resource_claims SET expires_at = ? WHERE claim_id = ?"
-            " AND agent_id = ? AND status = 'active' AND expires_at > ?",
-            (now + ttl_seconds, claim_id, agent_id, now))
+            "UPDATE resource_claims SET expires_at = MIN(?, created_at + 604800)"
+            " WHERE claim_id = ? AND agent_id = ? AND status = 'active'"
+            " AND expires_at > ? AND created_at + 604800 > ?",
+            (now + ttl_seconds, claim_id, agent_id, now, now))
         renewed = cursor.rowcount > 0
         conn.commit()
     return {"status": "renewed" if renewed else "not_found_or_expired",
@@ -1778,7 +1804,7 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
                 log_audit_event(
                     agent_id, "token_rejected", "Token presented for a revoked or unknown agent.",
                     outcome="denied", scope=payload.get("scope"),
-                    details={"reason": "agent_revoked", "jti": payload.get("jti")},
+                    details={"reason": "agent_revoked", "authenticated": False, "jti": payload.get("jti")},
                 )
                 raise HTTPException(status_code=401, detail="Scopr Guard: Agent access revoked.")
 
@@ -1786,7 +1812,7 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
                 log_audit_event(
                     agent_id, "token_rejected", "Token version is obsolete.",
                     outcome="denied", scope=payload.get("scope"),
-                    details={"reason": "token_version_obsolete", "jti": payload.get("jti")},
+                    details={"reason": "token_version_obsolete", "authenticated": False, "jti": payload.get("jti")},
                 )
                 raise HTTPException(status_code=401, detail="Scopr Guard: Token version obsolete.")
 
@@ -1798,7 +1824,7 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
             if cnf.get("jkt") != pop_thumbprint(agent["pop_public_key"]):
                 log_audit_event(agent_id, "token_rejected", "Token not bound to agent PoP key.",
                                 outcome="denied", scope=payload.get("scope"),
-                                details={"reason": "pop_binding_mismatch", "jti": payload.get("jti")})
+                                details={"reason": "pop_binding_mismatch", "authenticated": False, "jti": payload.get("jti")})
                 raise HTTPException(status_code=401, detail="Scopr Guard: Token not bound to proof-of-possession key.")
             sig_b64 = request.headers.get("x-scopr-pop")
             ts_raw = request.headers.get("x-scopr-pop-timestamp")
@@ -1806,7 +1832,7 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
             if not sig_b64 or not ts_raw or not nonce or len(nonce) > 128 or len(sig_b64) > 256:
                 log_audit_event(agent_id, "token_rejected", "Missing proof-of-possession signature.",
                                 outcome="denied", scope=payload.get("scope"),
-                                details={"reason": "pop_missing", "jti": payload.get("jti")})
+                                details={"reason": "pop_missing", "authenticated": False, "jti": payload.get("jti")})
                 raise HTTPException(status_code=401, detail="Scopr Guard: Proof-of-possession signature required.")
             try:
                 ts = int(ts_raw)
@@ -1825,7 +1851,7 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
             except (InvalidSignature, Exception):
                 log_audit_event(agent_id, "token_rejected", "Invalid proof-of-possession signature.",
                                 outcome="denied", scope=payload.get("scope"),
-                                details={"reason": "pop_invalid", "jti": payload.get("jti")})
+                                details={"reason": "pop_invalid", "authenticated": False, "jti": payload.get("jti")})
                 raise HTTPException(status_code=401, detail="Scopr Guard: Invalid proof-of-possession signature.")
             # Atomic check-and-record in SQLite after verification:
             # concurrent replays (including in other worker processes)
@@ -1848,7 +1874,7 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
             if replay:
                 log_audit_event(agent_id, "token_rejected", "Replayed proof-of-possession nonce.",
                                 outcome="denied", scope=payload.get("scope"),
-                                details={"reason": "pop_replay", "jti": payload.get("jti")})
+                                details={"reason": "pop_replay", "authenticated": False, "jti": payload.get("jti")})
                 raise HTTPException(status_code=401, detail="Scopr Guard: Proof-of-possession replay detected.")
         # Task contract: token is bound to one approved job with an action
         # budget. Each verified use spends one action; exhausted/expired/
@@ -1895,14 +1921,14 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
         record_auth_failure(request)
         log_audit_event(
             "unknown", "token_rejected", "Expired token presented.",
-            outcome="denied", details={"reason": "token_expired"},
+            outcome="denied", details={"reason": "token_expired", "authenticated": False},
         )
         raise HTTPException(status_code=401, detail="Token has expired.")
     except jwt.InvalidTokenError as e:
         record_auth_failure(request)
         log_audit_event(
             "unknown", "token_rejected", "Invalid token presented.",
-            outcome="denied", details={"reason": "invalid_token"},
+            outcome="denied", details={"reason": "invalid_token", "authenticated": False},
         )
         raise HTTPException(status_code=401, detail=f"Invalid token: {str(e)}")
 
