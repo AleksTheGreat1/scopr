@@ -1,5 +1,11 @@
 # Changelog
 
+## Suite v4.5 — 2027-01-02
+
+Scopr->Witnesr auto-sealing: verdicts, receipts and conflict stops
+seal automatically when configured, durable retry queue, idempotent,
+failure never breaks verdicts. Quickstart proves the loop.
+
 ## Unreleased — Witnesr auto-sealing, 2027-01-02
 
 Local, awaiting approval, not published. Optional
