@@ -88,8 +88,14 @@ def _reference_payload(kind, payload, reason, detail=""):
     idempotent retries produce the same reference entry."""
     try:
         raw = _canonical(payload).encode("utf-8", "surrogatepass")
-    except (ValueError, TypeError):
-        raw = repr(payload).encode("utf-8", "replace")
+    except (ValueError, TypeError, RecursionError):
+        try:
+            raw = repr(payload).encode("utf-8", "replace")
+        except RecursionError:
+            # Pathologically nested: repr recurses too. The reference
+            # still records that something unserialisable was sealed
+            # by reference rather than crashing the verdict path.
+            raw = f"<unserialisable {type(payload).__name__}>".encode()
     return {
         "sealed_by_reference": True,
         "source_kind": kind,
@@ -100,13 +106,54 @@ def _reference_payload(kind, payload, reason, detail=""):
     }
 
 
+def _payload_json_exact(payload):
+    """True iff payload survives JSON storage byte-for-byte in
+    meaning. Canonical dumps alone silently ALTERS some payloads:
+    int/bool dict keys collapse ({1:'a', True:'b'} -> {'1':'b'}),
+    tuples become lists, and lone surrogates encode via
+    surrogatepass only to crash the SQLite queue insert -- the seal
+    then reports failed instead of sealing by reference. Walk
+    iteratively (bounded depth/nodes) so pathological nesting is a
+    reference seal, not a RecursionError into the verdict path."""
+    stack = [(payload, 0)]
+    nodes = 0
+    while stack:
+        obj, depth = stack.pop()
+        nodes += 1
+        if depth > 64 or nodes > 100_000:
+            return False
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if not isinstance(k, str) or any(
+                        0xD800 <= ord(c) <= 0xDFFF for c in k):
+                    return False
+                stack.append((v, depth + 1))
+        elif isinstance(obj, list):
+            stack.extend((v, depth + 1) for v in obj)
+        elif isinstance(obj, str):
+            if any(0xD800 <= ord(c) <= 0xDFFF for c in obj):
+                return False
+        elif obj is None or isinstance(obj, bool) \
+                or isinstance(obj, int):
+            pass
+        elif isinstance(obj, float):
+            if obj != obj or obj in (float("inf"), float("-inf")):
+                return False
+        else:
+            return False
+    return True
+
+
 def _prepare_payload(kind, payload):
     """Return (payload_to_seal, by_reference). Oversize or
     non-JSON payloads become digest references up front, which also
     bounds queue-row size."""
+    if not _payload_json_exact(payload):
+        return _reference_payload(kind, payload,
+                                  "payload_not_json_exact"), True
     try:
-        raw = _canonical(payload).encode("utf-8", "surrogatepass")
-    except (ValueError, TypeError) as exc:
+        raw = _canonical(payload).encode("utf-8")
+    except (ValueError, TypeError, RecursionError) as exc:
         return _reference_payload(kind, payload, "payload_not_json",
                                   exc), True
     if len(raw) > _WITNESR_MAX_PAYLOAD_BYTES:
@@ -181,8 +228,8 @@ class WitnesrSealer:
             # Key separation: the evidence-signing key must not double
             # as the token-signing or admin key.
             raise SealConfigError(
-                "SCOPR_WITNESR_KEY must differ from SCOPR_JWT_SECRET "
-                "and SCOPR_ADMIN_KEY")
+                "SCOPR_WITNESR_KEY must differ from SCOPR_JWT_SECRET, "
+                "SCOPR_ADMIN_KEY and SCOPR_AUDIT_SIGNING_KEY")
         self.witnesr_db = witnesr_db
         self.queue_db_path = queue_db_path
         self._private_key = private_key
@@ -194,6 +241,7 @@ class WitnesrSealer:
         self._on_event = on_event
         self._clock = clock
         self._ledger = None
+        self._ledger_file_seen = False
         self._ledger_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
@@ -270,9 +318,23 @@ class WitnesrSealer:
     def _get_ledger(self):
         with self._ledger_lock:
             if self._ledger is None:
+                # A ledger file that existed and then vanished must
+                # not be silently recreated as a fresh empty chain
+                # (seq restarts at 1, status reports ok, the old
+                # evidence is gone). Fail the attempt; seals queue
+                # until the operator restores the file. Injected
+                # fake ledgers never create the file, so only a
+                # file actually seen at open arms this guard.
+                if self._ledger_file_seen \
+                        and not os.path.exists(self.witnesr_db):
+                    raise RuntimeError(
+                        "Witnesr ledger file disappeared; refusing to "
+                        "recreate an empty chain (restore the file)")
                 self._ledger = self._factory(
                     self.witnesr_db, private_key=self._private_key,
                     hmac_key=self._hmac_key)
+                if os.path.exists(self.witnesr_db):
+                    self._ledger_file_seen = True
             return self._ledger
 
     def _drop_ledger(self):
@@ -302,7 +364,29 @@ class WitnesrSealer:
         """
         if not idempotency_key:
             idempotency_key = f"scopr:{kind}:{os.urandom(16).hex()}"
-        idempotency_key = str(idempotency_key)[:128]
+        idempotency_key = str(idempotency_key)
+        # Never truncate: two distinct keys sharing a 128-char prefix
+        # collided in the queue and the second payload was reported
+        # sealed when only the first ever reached the ledger.
+        # Likewise an unusable kind/contract would poison the queue
+        # with a row Witnesr can never accept. Fail honestly, queue
+        # nothing.
+        def _bad_text(v, limit):
+            return not isinstance(v, str) or not v.strip() \
+                or len(v) > limit or any(
+                    ord(c) < 32 or ord(c) == 127
+                    or 0xD800 <= ord(c) <= 0xDFFF for c in v)
+        if len(idempotency_key) > 128 or _bad_text(kind, 64) \
+                or (contract_id is not None
+                    and _bad_text(contract_id, 128)):
+            self._last_error = "seal kind/contract/idempotency_key invalid"
+            self._emit("witnesr_seal_failed",
+                       {"kind": str(kind)[:64],
+                        "idempotency_key": idempotency_key[:128],
+                        "error": "invalid seal identifiers"})
+            return {"status": "failed", "seq": None,
+                    "idempotency_key": idempotency_key[:128],
+                    "by_reference": False}
         payload, by_reference = _prepare_payload(kind, payload)
         now = self._clock()
         try:
@@ -324,8 +408,51 @@ class WitnesrSealer:
             # under an authenticated flood while the ledger is down.
             return self._attempt_direct(kind, payload, contract_id,
                                         idempotency_key, by_reference)
+        # Idempotency-key reuse for a DIFFERENT event must not report
+        # the first event's seal as this one's (Witnesr itself
+        # rejects this; the queue shortcut bypassed that check).
+        # Receipts are the one legit re-seal with volatile fields:
+        # issued_at/signature change per issuance while the content
+        # digest (the idem key) does not, so compare content only.
+        def _comparable(p):
+            if isinstance(p, dict):
+                return {k: v for k, v in p.items() if k not in (
+                    "issued_at", "signature", "signature_scheme")}
+            return p
+        try:
+            same = row["kind"] == kind \
+                and row["contract_id"] == contract_id \
+                and _canonical(_comparable(json.loads(row["payload"]))) \
+                == _canonical(_comparable(payload))
+        except Exception:
+            same = False
+        if not same:
+            self._last_error = ("idempotency_key already used for a "
+                                "different seal")
+            self._emit("witnesr_seal_failed",
+                       {"kind": kind,
+                        "idempotency_key": idempotency_key,
+                        "error": "idempotency_key reuse for different "
+                                 "payload/kind/contract"})
+            return {"status": "failed", "seq": None,
+                    "idempotency_key": idempotency_key,
+                    "by_reference": by_reference}
         if row["status"] == "sealed":
             return {"status": "sealed", "seq": row["witnesr_seq"],
+                    "idempotency_key": idempotency_key,
+                    "by_reference": bool(row["by_reference"])}
+        if row["status"] == "failed":
+            # Terminal until operator flush (include_failed): a
+            # caller re-sealing in a loop must not resurrect it.
+            return {"status": "failed", "seq": None,
+                    "idempotency_key": idempotency_key,
+                    "by_reference": bool(row["by_reference"])}
+        if row["next_attempt_at"] and row["next_attempt_at"] > now:
+            # Respect backoff: re-sealing the same event (e.g. a
+            # receipt re-GET loop while the ledger is down) used to
+            # burn all max_attempts in seconds and mark the seal
+            # failed long before the ledger could recover.
+            return {"status": "pending", "seq": None,
                     "idempotency_key": idempotency_key,
                     "by_reference": bool(row["by_reference"])}
         return self._attempt_row(row)
@@ -493,13 +620,17 @@ class WitnesrSealer:
     def status(self):
         counts = queue_counts(self.queue_db_path)
         public_key = None
+        ledger_ok = True
         try:
             public_key = getattr(self._get_ledger(), "public_key", None)
-        except Exception:
-            pass
+        except Exception as exc:
+            # e.g. ledger file deleted: status must not report ok
+            # over a vanished chain.
+            ledger_ok = False
+            self._last_error = str(exc)[:500]
         return {
             "configured": True,
-            "status": ("failed" if counts["failed"]
+            "status": ("failed" if counts["failed"] or not ledger_ok
                        else "pending" if counts["pending"] else "ok"),
             "witnesr_db": self.witnesr_db,
             "signing": "ed25519" if self._private_key else "hmac-sha256",

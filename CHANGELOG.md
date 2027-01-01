@@ -1,5 +1,11 @@
 # Changelog
 
+## Suite v4.6 — 2027-01-02
+
+FP calibration 0.63%->0.045%, low-and-slow colluding detection,
+claim expiry index (latency tail), critical PoP small-order forgery
+closed, auto-seal idempotency. 399->431 tests.
+
 ## Suite v4.5 — 2027-01-02
 
 Scopr->Witnesr auto-sealing: verdicts, receipts and conflict stops

@@ -112,6 +112,7 @@ class ScoprClient:
         # Token minting now requires the per-agent secret.
         self._deprecated_admin_key = admin_key
         self._cached_tokens: Dict[Tuple[str, str, Optional[str]], str] = {}
+        self._cached_token_lifetimes: Dict[Tuple[str, str, Optional[str]], int] = {}
         self.session = requests.Session()
 
     def _detail(self, response) -> str:
@@ -177,6 +178,8 @@ class ScoprClient:
         # Cache key includes contract: a token minted under contract A
         # must never be reused (spending A's budget) for other work.
         self._cached_tokens[(agent_id, scope, contract_id)] = token
+        self._cached_token_lifetimes[(agent_id, scope, contract_id)] = \
+            expires_in_minutes
         return token
 
     def _cached_token_fresh(self, agent_id, scope, contract_id=None):
@@ -210,8 +213,13 @@ class ScoprClient:
         per-agent mint rate limit (300/min) under sustained load and
         churns the audit log; the token is still verified server-side
         on every use, so caching weakens nothing."""
+        # A token minted for a longer lifetime must not be handed to
+        # a caller who asked for a shorter one (it may be passed to
+        # a less-trusted tool): remint on lifetime mismatch.
+        minted_for = self._cached_token_lifetimes.get(
+            (agent_id, scope, contract_id))
         token = self._cached_token_fresh(agent_id, scope, contract_id)
-        if token:
+        if token and minted_for in (None, expires_in_minutes):
             return token
         return self.get_token(agent_id, scope,
                               expires_in_minutes=expires_in_minutes,
@@ -300,27 +308,43 @@ class ScoprClient:
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             sig = inspect.signature(func)
 
-            @functools.wraps(func)
-            def wrapper(*args: Any, **kwargs: Any) -> Any:
+            def _authorize(kwargs):
                 token = self.get_token_cached(agent_id, scope,
                                               contract_id=contract_id)
                 verified = self.verify_token(token)
-
                 # Defence in depth: never run the tool unless the verified
                 # token is for exactly this agent and scope.
-                if verified.get("agent_id") != agent_id or verified.get("granted_scope") != scope:
+                if not isinstance(verified, dict) \
+                        or verified.get("agent_id") != agent_id \
+                        or verified.get("granted_scope") != scope:
                     raise PermissionError(
                         "Scopr Verification Failed: token agent/scope mismatch "
                         f"(expected {agent_id}/{scope}, got "
-                        f"{verified.get('agent_id')}/{verified.get('granted_scope')})"
+                        f"{verified.get('agent_id') if isinstance(verified, dict) else type(verified).__name__}/"
+                        f"{verified.get('granted_scope') if isinstance(verified, dict) else '-'})"
                     )
-
-                # Dynamically inject the verified context if the tool accepts it
                 if "scopr_token" in sig.parameters:
                     kwargs["scopr_token"] = token
                 if "scopr_auth" in sig.parameters:
                     kwargs["scopr_auth"] = verified
 
+            # Async tools get an async wrapper (as in McpGuard): the
+            # sync wrapper authorized -- spending contract budget --
+            # at call time and returned a bare coroutine, so budget
+            # was spent even if the coroutine was never awaited, and
+            # frameworks checking iscoroutinefunction mis-wired it.
+            if inspect.iscoroutinefunction(func) or \
+                    inspect.iscoroutinefunction(
+                        getattr(func, "__call__", None)):
+                @functools.wraps(func)
+                async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                    _authorize(kwargs)
+                    return await func(*args, **kwargs)
+                return async_wrapper
+
+            @functools.wraps(func)
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                _authorize(kwargs)
                 return func(*args, **kwargs)
 
             return wrapper
@@ -536,4 +560,5 @@ class ScoprClient:
         if response.status_code != 200:
             raise RuntimeError(f"Scopr revocation failed: {self._detail(response)}")
         self._cached_tokens = {k: v for k, v in self._cached_tokens.items() if k[0] != agent_id}
+        self._cached_token_lifetimes = {k: v for k, v in self._cached_token_lifetimes.items() if k[0] != agent_id}
         return response.json()

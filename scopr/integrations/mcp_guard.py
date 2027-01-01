@@ -53,7 +53,9 @@ class McpGuard:
         else:
             token = self.client.get_token(self.agent_id, scope)
         verified = self.client.verify_token(token)
-        if verified.get("agent_id") != self.agent_id or verified.get("granted_scope") != scope:
+        if not isinstance(verified, dict) \
+                or verified.get("agent_id") != self.agent_id \
+                or verified.get("granted_scope") != scope:
             raise PermissionError("Scopr MCP Guard: token agent/scope mismatch")
         return verified
 
@@ -65,7 +67,11 @@ class McpGuard:
         # Note authorize() itself is sync HTTP; in an async server it
         # blocks the event loop for its duration (documented
         # residual -- run the guard in a threadpool executor there).
-        if inspect.iscoroutinefunction(handler):
+        # Callable objects with async __call__ are async handlers too:
+        # iscoroutinefunction(instance) is False, so they got the sync
+        # wrapper and budget was spent before any await.
+        if inspect.iscoroutinefunction(handler) or \
+                inspect.iscoroutinefunction(getattr(handler, "__call__", None)):
             @functools.wraps(handler)
             async def guarded_async(*args, **kwargs):
                 self.authorize(tool_name)
@@ -79,4 +85,9 @@ class McpGuard:
         return guarded
 
     def wrap_tools(self, handlers: Dict[str, Callable[..., Any]]) -> Dict[str, Callable[..., Any]]:
+        # Fail at wiring time, not first call: an unmapped tool in the
+        # batch is a configuration error the operator should see at
+        # startup (it already failed closed at call time).
+        for name in handlers:
+            self.scope_for(name)
         return {name: self.wrap(name, fn) for name, fn in handlers.items()}

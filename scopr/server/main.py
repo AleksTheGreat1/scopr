@@ -481,11 +481,34 @@ def generate_agent_secret() -> str:
     return secrets.token_urlsafe(32)
 
 
+# Small-order Ed25519 points (same y-coordinate set Witnesr rejects):
+# with an identity/small-order PoP public key the verification equation
+# [S]B = R + [H]A is satisfiable with NO private key (pick r, R=[r]B,
+# S=r), so a stolen token plus a forged proof verified as pop_verified.
+_POP_SMALL_ORDER_Y = frozenset((
+    0, 1, 2 ** 255 - 20,
+    2707385501144840649318225287225658788936804267575313519463743609750303402022,
+    55188659117513257062467267217118295137698188065244968500265048394206261417927))
+
+
 def pop_thumbprint(public_key_b64: str) -> str:
-    """SHA-256 thumbprint of an agent's Ed25519 public key (raw 32 bytes, b64)."""
+    """SHA-256 thumbprint of an agent's Ed25519 public key (raw 32 bytes, b64).
+
+    Canonical base64 only (pad-bit variants are a second spelling of
+    one credential) and never a small-order/off-curve point."""
     raw = base64.b64decode(public_key_b64, validate=True)
-    if len(raw) != 32:
+    if len(raw) != 32 or base64.b64encode(raw).decode() != public_key_b64:
         raise ValueError("Ed25519 public key must be 32 raw bytes, base64-encoded.")
+    p = 2 ** 255 - 19
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y >= p or y in _POP_SMALL_ORDER_Y:
+        raise ValueError("Ed25519 public key is a small-order point.")
+    d = (-121665 * pow(121666, p - 2, p)) % p
+    y2 = y * y % p
+    denom = (d * y2 + 1) % p
+    if denom == 0 or pow((y2 - 1) * pow(denom, p - 2, p) % p,
+                         (p - 1) // 2, p) != 1:
+        raise ValueError("Ed25519 public key is not a valid curve point.")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -664,6 +687,10 @@ def init_db():
                      " ON verdicts(contract_id, created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_contracts_agent_status"
                      " ON task_contracts(agent_id, status, expires_at)")
+        # Gaps test 2027-01-02: claim expiry sweep scanned every
+        # active claim per claim (p99 seconds at concurrency 25+).
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_claims_status_expiry"
+                     " ON resource_claims(status, expires_at)")
         conn.commit()
     for suffix in ("", "-wal", "-shm"):
         try:
@@ -673,6 +700,23 @@ def init_db():
 
 
 init_db()
+
+
+def _expire_stale_claims(cursor, now):
+    """Expire lapsed/corrupt claims with two index-range updates.
+
+    A single OR/typeof predicate scanned every active claim on every
+    claim creation (latency tail, gaps test 2027-01-02). Split ranges
+    use idx_claims_status_expiry. Corrupt TEXT/BLOB expiries sort
+    after every number in SQLite, so the far-future branch catches
+    them; no legit claim outlives creation+7d (heartbeat cap).
+    """
+    cursor.execute(
+        "UPDATE resource_claims SET status='expired'"
+        " WHERE status='active' AND expires_at <= ?", (now,))
+    cursor.execute(
+        "UPDATE resource_claims SET status='expired'"
+        " WHERE status='active' AND expires_at > ? + 8 * 86400", (now,))
 
 
 def log_audit_event(
@@ -804,7 +848,9 @@ def _seal_audit_event(event, details):
 try:
     WITNESR_SEALER = WitnesrSealer.from_env(
         queue_db_path=DB_FILE, on_event=_seal_audit_event,
-        forbidden_hmac_keys=(JWT_SECRET, ADMIN_KEY))
+        # Audit-stream key included: one HMAC key must not sign both
+        # the audit stream and the evidence ledger.
+        forbidden_hmac_keys=(JWT_SECRET, ADMIN_KEY, _AUDIT_SIGNING_KEY))
 except SealConfigError as exc:
     raise RuntimeError(f"FATAL: {exc}")
 if WITNESR_SEALER is not None:
@@ -1980,37 +2026,46 @@ def contract_receipt(contract_id: str, admin_key: str = Depends(verify_admin)):
             raise HTTPException(status_code=409,
                                 detail="Contract data is corrupted; receipt cannot be issued.")
         # Only this job's window: unrelated claims/events from other jobs
-        # must not be signed into this contract's receipt.
+        # must not be signed into this contract's receipt. The window
+        # ends at contract expiry -- without an upper bound, claims
+        # and denials from the agent's NEXT job (after this contract
+        # expired/completed) were signed into this receipt.
         claims_total = cursor.execute(
             "SELECT COUNT(*) FROM resource_claims WHERE agent_id = ?"
-            " AND created_at >= ?",
-            (contract["agent_id"], contract["created_at"])).fetchone()[0]
+            " AND created_at >= ? AND created_at <= ?",
+            (contract["agent_id"], contract["created_at"],
+             contract["expires_at"])).fetchone()[0]
         cursor.execute("SELECT claim_id, resource, intent, mode, status, created_at, expires_at"
-                       " FROM resource_claims WHERE agent_id = ? AND created_at >= ?"
+                       " FROM resource_claims WHERE agent_id = ?"
+                       " AND created_at >= ? AND created_at <= ?"
                        " ORDER BY created_at LIMIT 1000",
-                       (contract["agent_id"], contract["created_at"]))
+                       (contract["agent_id"], contract["created_at"],
+                        contract["expires_at"]))
         claims = [dict(r) for r in cursor.fetchall()]
         window_start = datetime.datetime.fromtimestamp(
             contract["created_at"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        window_end = datetime.datetime.fromtimestamp(
+            contract["expires_at"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         # Round 7: a receipt must never silently drop evidence. The old
         # latest-100 window let an agent bury a denial under 100 benign
         # events. Denied events are always included (up to the cap),
         # totals are signed in, and truncation is flagged explicitly.
         events_total = cursor.execute(
             "SELECT COUNT(*) FROM audit_logs WHERE agent_id = ?"
-            " AND timestamp >= ?",
-            (contract["agent_id"], window_start)).fetchone()[0]
+            " AND timestamp >= ? AND timestamp <= ?",
+            (contract["agent_id"], window_start, window_end)).fetchone()[0]
         cursor.execute(
             "SELECT id, event_type, outcome, scope, description, timestamp"
             " FROM audit_logs WHERE agent_id = ? AND timestamp >= ?"
-            " AND outcome = 'denied' ORDER BY id LIMIT 1000",
-            (contract["agent_id"], window_start))
+            " AND timestamp <= ? AND outcome = 'denied'"
+            " ORDER BY id LIMIT 1000",
+            (contract["agent_id"], window_start, window_end))
         by_id = {r["id"]: dict(r) for r in cursor.fetchall()}
         cursor.execute(
             "SELECT id, event_type, outcome, scope, description, timestamp"
             " FROM audit_logs WHERE agent_id = ? AND timestamp >= ?"
-            " ORDER BY id DESC LIMIT 1000",
-            (contract["agent_id"], window_start))
+            " AND timestamp <= ? ORDER BY id DESC LIMIT 1000",
+            (contract["agent_id"], window_start, window_end))
         for r in cursor.fetchall():
             by_id.setdefault(r["id"], dict(r))
         events = [by_id[k] for k in sorted(by_id)][:2000]
@@ -2182,7 +2237,14 @@ _WRITE_INTENT_WORDS = ("delete", "edit", "write", "fix", "implement",
                        "gut", "scrub", "halt", "restart", "redeploy",
                        "upgrade", "downgrade", "deactivate", "suspend",
                        "quarantine", "decommission", "wrote", "written",
-                       "rotate", "revoking")
+                       "rotate", "revoking",
+                       # Adversarial round: plain synonyms and
+                       # non-English delete verbs hid write jobs in
+                       # read claims ("review hotfix", "borrar todo").
+                       "mutate", "hotfix", "teardown", "demolish",
+                       "backfill", "provision", "expunge", "tamper",
+                       "revamp", "redo", "borrar", "eliminar",
+                       "loschen", "supprimer", "cancella")
 
 
 def _intent_words(intent: str) -> set:
@@ -2320,6 +2382,11 @@ def _normalize_resource(resource: str) -> str:
     if not sep:
         prefix, rest = "", resource
     prefix = prefix.strip().strip(":").casefold()
+    # Namespace synonyms minted parallel claims on one resource:
+    # github:o/r/f.py beside repo:o/r/f.py, database: beside db:.
+    # Over-conflicting across hosts beats a silent referee bypass.
+    prefix = {"github": "repo", "gitlab": "repo",
+              "database": "db", "filesystem": "file"}.get(prefix, prefix)
     rest = rest.lstrip(":")
     parts = []
     for seg in rest.split("/"):
@@ -2446,17 +2513,7 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
-        cursor.execute(
-            # typeof guard: a corrupt TEXT expiry ('never') compares
-            # > any REAL in SQLite and blocked its resource forever.
-            # Corrupt-expiry claims are expired here (recovery), not
-            # honoured -- they cannot be trusted to ever lapse.
-            "UPDATE resource_claims SET status='expired'"
-            " WHERE status='active' AND (typeof(expires_at)"
-            " NOT IN ('integer','real') OR expires_at <= ?"
-            # No legit claim outlives creation+7d (heartbeat cap);
-            # a far-future numeric expiry is corrupt, not a squat.
-            " OR expires_at > ? + 8 * 86400)", (now, now))
+        _expire_stale_claims(cursor, now)
         # Bound table growth from claim churn: terminal claims older
         # than 90 days (past any 30-day contract receipt window) are
         # purged a bounded batch at a time.
@@ -2693,17 +2750,7 @@ def list_claims(resource: str, admin_key: str = Depends(verify_admin)):
     resource = _normalize_resource(resource)
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute(
-            # typeof guard: a corrupt TEXT expiry ('never') compares
-            # > any REAL in SQLite and blocked its resource forever.
-            # Corrupt-expiry claims are expired here (recovery), not
-            # honoured -- they cannot be trusted to ever lapse.
-            "UPDATE resource_claims SET status='expired'"
-            " WHERE status='active' AND (typeof(expires_at)"
-            " NOT IN ('integer','real') OR expires_at <= ?"
-            # No legit claim outlives creation+7d (heartbeat cap);
-            # a far-future numeric expiry is corrupt, not a squat.
-            " OR expires_at > ? + 8 * 86400)", (now, now))
+        _expire_stale_claims(cursor, now)
         # Overlapping claims (ancestors + descendants), not just exact:
         # an admin checking repo:o/r/dir saw [] while repo:o/r/dir/file.py
         # was actively claimed -- a referee blind spot.

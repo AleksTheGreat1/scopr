@@ -154,6 +154,13 @@ def test_max_attempts_marks_failed_then_admin_flush_recovers(tmp_path):
     ledger.fail_with = sqlite3.OperationalError("disk full")
     assert sealer.seal("verdict", {}, idempotency_key="k1")["status"] \
         == "pending"
+    # Re-sealing inside the backoff window must not burn attempts;
+    # rewind next_attempt_at the way time passing would.
+    assert sealer.seal("verdict", {}, idempotency_key="k1")["status"] \
+        == "pending"
+    conn = sqlite3.connect(sealer.queue_db_path)
+    conn.execute("UPDATE witnesr_seal_queue SET next_attempt_at = 0")
+    conn.commit(); conn.close()
     assert sealer.seal("verdict", {}, idempotency_key="k1")["status"] \
         == "failed"
     assert sealer.status()["failed"] == 1
