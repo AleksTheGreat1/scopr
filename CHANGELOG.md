@@ -1,5 +1,13 @@
 # Changelog
 
+## Suite v4.1 — 2027-01-01
+
+Adversarial round 7: unauthenticated victim framing/lockout fixed
+(per-agent limits charge only after secret proven; unauthenticated
+denials never auto-revoke), receipt evidence burial, probe SSRF/
+slow-trickle, log-poisoning and config-boolean fixes. 22 attacks,
+18 vulnerabilities reproduced, 22/22 repelled.
+
 ## Suite v4.0 — 2027-01-01
 
 Rate limiting (per-agent/per-IP, strict auth-failure bucket, 429 with one

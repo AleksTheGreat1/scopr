@@ -25,13 +25,14 @@ import socket
 import threading
 import http.client
 import ssl
+import stat as _stat
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 from dotenv import load_dotenv
 
 load_dotenv()
 
-VERSION = "0.3.13"
+VERSION = "0.3.14"
 app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version=VERSION)
 security = HTTPBearer()
 
@@ -47,16 +48,24 @@ if not JWT_SECRET or not ADMIN_KEY:
 admin_key_header = APIKeyHeader(name="X-Admin-Key", auto_error=True)
 agent_secret_header = APIKeyHeader(name="X-Agent-Secret", auto_error=True)
 
-# --- Rate limiting (Suite v4 stage 2) ---
-# Fixed-window counters, per process. Authenticated attempt limits are
-# deliberately generous (legit claim load ~170/s across agents must pass);
-# authentication *failures* get a much stricter bucket, which is what stops
-# credential guessing and unauthenticated audit flooding. A blocked caller
-# gets 429 and exactly one audit event per window per key, so the limiter
-# itself cannot be used to flood the audit log. Multi-process deployments
-# get the limit multiplied by worker count (documented residual).
+# --- Rate limiting (Suite v4 stage 2; round 7 hardening) ---
+# Sliding-window counters (current window + weighted previous window, so
+# a boundary-straddling burst cannot double the limit), per process.
+# Authenticated attempt limits are deliberately generous (legit claim
+# load ~170/s across agents must pass); authentication *failures* get a
+# much stricter per-IP bucket, which is what stops credential guessing
+# and unauthenticated audit flooding. Per-agent buckets are only charged
+# AFTER the caller proves the agent secret, and auth-failure blocking is
+# per-IP only: an unauthenticated attacker who merely knows a victim's
+# agent_id must not be able to burn the victim's bucket and lock them
+# out (round 7). A blocked caller gets 429 and exactly one audit event
+# per window per key, so the limiter itself cannot flood the audit log.
+# Counter keys are capped so attacker-chosen keys cannot grow memory
+# without bound. Multi-process deployments get the limit multiplied by
+# worker count (documented residual).
 _RATE_LOCK = threading.Lock()
 _RATE_COUNTERS: dict = {}
+_RATE_MAX_KEYS = 10000
 _RATE_DEFAULTS = {  # bucket: (per-agent/min, per-IP/min); 0 = no limit
     "mint": (300, 6000),
     "claims": (600, 12000),
@@ -79,42 +88,74 @@ def _rate_limit(bucket, kind):
 def _client_ip(request):
     return request.client.host if request is not None and request.client else "unknown"
 
+def _rate_effective(entry, now):
+    """Weighted sliding-window count for (window, count, audited, prev)."""
+    window, count, _audited, prev = entry
+    cur = int(now // 60)
+    if window == cur:
+        elapsed = now - cur * 60
+        return count + prev * (1 - elapsed / 60)
+    if window == cur - 1:
+        elapsed = now - cur * 60
+        return count * (1 - elapsed / 60)
+    return 0.0
+
 def _rate_hit(bucket, key, limit, now=None):
-    """Record one hit; return (allowed, count). Fixed 60s windows."""
+    """Record one hit; return (allowed, effective_count)."""
     if limit <= 0:
         return True, 0
     now = time.time() if now is None else now
     window = int(now // 60)
     with _RATE_LOCK:
-        # Prune stale windows so attacker-chosen keys cannot grow memory.
-        if len(_RATE_COUNTERS) > 10000:
-            for k in [k for k, v in _RATE_COUNTERS.items() if v[0] < window]:
+        if len(_RATE_COUNTERS) >= _RATE_MAX_KEYS:
+            # Prune windows that no longer contribute.
+            for k in [k for k, v in _RATE_COUNTERS.items()
+                      if v[0] < window - 1]:
                 del _RATE_COUNTERS[k]
-        cur_window, count, audited = _RATE_COUNTERS.get((bucket, key), (window, 0, False))
-        if cur_window != window:
-            cur_window, count, audited = window, 0, False
+            if len(_RATE_COUNTERS) >= _RATE_MAX_KEYS \
+                    and (bucket, key) not in _RATE_COUNTERS:
+                # Cap reached: do not store a new attacker-chosen key.
+                # The per-IP key is charged first and already stored, so
+                # the caller is still bounded by IP.
+                return True, 0
+        entry = _RATE_COUNTERS.get((bucket, key))
+        if entry is None or entry[0] < window - 1:
+            entry = (window, 0, False, 0)
+        elif entry[0] == window - 1:
+            entry = (window, 0, False, entry[1])
+        cur_window, count, audited, prev = entry
         count += 1
-        _RATE_COUNTERS[(bucket, key)] = (cur_window, count, audited)
-        return count <= limit, count
+        entry = (cur_window, count, audited, prev)
+        _RATE_COUNTERS[(bucket, key)] = entry
+        effective = _rate_effective(entry, now)
+        return effective <= limit, round(effective, 2)
 
 def _rate_mark_audited(bucket, key):
     with _RATE_LOCK:
         entry = _RATE_COUNTERS.get((bucket, key))
         if entry and not entry[2]:
-            _RATE_COUNTERS[(bucket, key)] = (entry[0], entry[1], True)
+            _RATE_COUNTERS[(bucket, key)] = (entry[0], entry[1], True, entry[3])
             return True
     return False
 
-def check_rate_limit(request, bucket, agent_id=None):
-    """Raise 429 (with one audit event per window) when over limit."""
+def check_rate_limit(request, bucket, agent_id=None,
+                     include_agent=True, include_ip=True):
+    """Raise 429 (with one audit event per window) when over limit.
+
+    Callers charge the per-IP bucket before authentication
+    (include_agent=False) and the per-agent bucket only after the agent
+    secret is verified (include_ip=False), so unauthenticated callers
+    cannot lock a victim agent out of its own bucket.
+    """
     if os.getenv("SCOPR_RATE_LIMIT_ENABLED", "true").lower() in ("0", "false", "no"):
         return
     ip = _client_ip(request)
     checks = []
-    if agent_id:
+    if include_ip:
+        checks.append((f"ip:{ip}", _rate_limit(bucket, "IP")))
+    if include_agent and agent_id:
         checks.append((f"agent:{str(agent_id)[:128]}",
                        _rate_limit(bucket, "AGENT")))
-    checks.append((f"ip:{ip}", _rate_limit(bucket, "IP")))
     for key, limit in checks:
         allowed, count = _rate_hit(bucket, key, limit)
         if not allowed:
@@ -125,7 +166,8 @@ def check_rate_limit(request, bucket, agent_id=None):
                     outcome="denied",
                     details={"reason": "rate_limited", "bucket": bucket,
                              "key": key, "limit_per_minute": limit,
-                             "count": count, "ip": ip})
+                             "count": count, "ip": ip,
+                             "authenticated": bool(include_agent and agent_id)})
             raise HTTPException(
                 status_code=429,
                 detail={"verdict": "rate_limited", "bucket": bucket,
@@ -134,18 +176,18 @@ def check_rate_limit(request, bucket, agent_id=None):
                 headers={"Retry-After": str(60 - int(time.time()) % 60)})
 
 def record_auth_failure(request, agent_id=None):
-    """Count a failed authentication; 429 once failures flood.
+    """Count a failed authentication; one audit event per window per key.
 
-    The failure that crosses the limit still returns its normal auth
-    error; subsequent attempts are stopped by check_auth_failures().
-    One audit event per window per key.
+    Blocking is per-IP only (see check_auth_failures); the per-agent+IP
+    counter is kept for audit visibility without letting an attacker
+    lock a victim agent out from another address.
     """
     if os.getenv("SCOPR_RATE_LIMIT_ENABLED", "true").lower() in ("0", "false", "no"):
         return
     ip = _client_ip(request)
     keys = [(f"ip:{ip}", _rate_limit("auth_failure", "IP"))]
     if agent_id:
-        keys.append((f"agent:{str(agent_id)[:128]}",
+        keys.append((f"agent:{str(agent_id)[:100]}@{ip}",
                      _rate_limit("auth_failure", "AGENT")))
     for key, limit in keys:
         allowed, count = _rate_hit("auth_failure", key, limit)
@@ -156,33 +198,32 @@ def record_auth_failure(request, agent_id=None):
                 outcome="denied",
                 details={"reason": "rate_limited", "bucket": "auth_failure",
                          "key": key, "limit_per_minute": limit,
-                         "count": count, "ip": ip})
+                         "count": count, "ip": ip, "authenticated": False})
 
 def check_auth_failures(request, agent_id=None):
-    """429 before doing auth work if this caller is already flooding."""
+    """429 before doing auth work if this IP is already flooding.
+
+    Deliberately per-IP only: a per-agent block keyed on the claimed
+    (unauthenticated) agent_id would let anyone lock a victim agent
+    out by failing authentication as them.
+    """
     if os.getenv("SCOPR_RATE_LIMIT_ENABLED", "true").lower() in ("0", "false", "no"):
         return
     ip = _client_ip(request)
-    keys = [(f"ip:{ip}", _rate_limit("auth_failure", "IP"))]
-    if agent_id:
-        keys.append((f"agent:{str(agent_id)[:128]}",
-                     _rate_limit("auth_failure", "AGENT")))
-    now = time.time(); window = int(now // 60)
+    limit = _rate_limit("auth_failure", "IP")
+    if limit <= 0:
+        return
+    now = time.time()
     with _RATE_LOCK:
-        for key, limit in keys:
-            if limit <= 0:
-                continue
-            cur_window, count, _a = _RATE_COUNTERS.get(
-                ("auth_failure", key), (window, 0, False))
-            if cur_window == window and count > limit:
-                raise HTTPException(
-                    status_code=429,
-                    detail={"verdict": "rate_limited",
-                            "bucket": "auth_failure",
-                            "message": "Too many failed authentication "
-                                       "attempts. Retry later."},
-                    headers={"Retry-After": str(60 - int(now) % 60)})
-
+        entry = _RATE_COUNTERS.get(("auth_failure", f"ip:{ip}"))
+        if entry and _rate_effective(entry, now) > limit:
+            raise HTTPException(
+                status_code=429,
+                detail={"verdict": "rate_limited",
+                        "bucket": "auth_failure",
+                        "message": "Too many failed authentication "
+                                   "attempts. Retry later."},
+                headers={"Retry-After": str(60 - int(now) % 60)})
 
 def verify_admin(request: Request, api_key: str = Security(admin_key_header)):
     """Admin key: provisioning, scope grants, rotation, revocation only.
@@ -389,6 +430,27 @@ def log_audit_event(
     type, outcome, scope, and optional structured details. Secrets and
     tokens are never included.
     """
+    # Round 7: attacker-controlled fields (claimed agent_id, requested
+    # scope, intent) are truncated before they reach stdout/SQLite, so a
+    # single request cannot write an unbounded audit record.
+    def _trunc(value, limit):
+        return value[:limit] if isinstance(value, str) else value
+    def _trunc_details(obj, depth=0):
+        if isinstance(obj, str):
+            return obj[:512]
+        if depth > 3:
+            return obj
+        if isinstance(obj, dict):
+            return {str(k)[:128]: _trunc_details(v, depth + 1)
+                    for k, v in list(obj.items())[:50]}
+        if isinstance(obj, (list, tuple)):
+            return [_trunc_details(v, depth + 1) for v in obj[:50]]
+        return obj
+    agent_id = _trunc(str(agent_id), 128)
+    event_type = _trunc(str(event_type), 128)
+    outcome = _trunc(str(outcome), 32)
+    scope = _trunc(scope, 128)
+    description = _trunc(str(description), 2000)
     record = {
         "event_id": str(uuid.uuid4()),
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -397,7 +459,7 @@ def log_audit_event(
         "outcome": outcome,
         "scope": scope,
         "description": description,
-        "details": details or {},
+        "details": _trunc_details(details or {}),
     }
     # Signed audit stream (Suite v4): when SCOPR_AUDIT_SIGNING_KEY is set,
     # each stdout JSON line carries an HMAC-SHA256 signature over the
@@ -681,14 +743,8 @@ def generate_agent_token(
     only ever authenticate as itself.
     """
     check_auth_failures(request, agent_id)
-    check_rate_limit(request, "mint", agent_id)
-    if expires_in_minutes > 60 or expires_in_minutes < 1:
-        log_audit_event(
-            agent_id, "token_denied", "Token lifetime outside 1-60 minutes.",
-            outcome="denied", scope=requested_scope,
-            details={"reason": "invalid_lifetime", "expires_in_minutes": expires_in_minutes},
-        )
-        raise HTTPException(status_code=400, detail="Token lifetime must be between 1 and 60 minutes.")
+    # Per-IP bucket only until the secret is proven (round 7 lockout).
+    check_rate_limit(request, "mint", agent_id, include_agent=False)
 
     with get_db() as conn:
         cursor = conn.cursor()
@@ -706,10 +762,21 @@ def generate_agent_token(
             log_audit_event(
                 agent_id, "token_denied", "Invalid agent credentials.",
                 outcome="denied", scope=requested_scope,
-                details={"reason": "invalid_agent_secret"},
+                details={"reason": "invalid_agent_secret",
+                         "authenticated": False},
             )
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
 
+        check_rate_limit(request, "mint", agent_id, include_ip=False)
+        if expires_in_minutes > 60 or expires_in_minutes < 1:
+            log_audit_event(
+                agent_id, "token_denied", "Token lifetime outside 1-60 minutes.",
+                outcome="denied", scope=requested_scope,
+                details={"reason": "invalid_lifetime",
+                         "expires_in_minutes": expires_in_minutes,
+                         "authenticated": True},
+            )
+            raise HTTPException(status_code=400, detail="Token lifetime must be between 1 and 60 minutes.")
         if agent["status"] != "active":
             log_audit_event(
                 agent_id, "token_denied", "Agent is revoked.",
@@ -960,8 +1027,12 @@ def _resolve_probe_host(hostname, port):
     if os.getenv("SCOPR_ALLOW_PRIVATE_PROBES", "").lower() not in ("1", "true"):
         for ip_text in ips:
             ip = ipaddress.ip_address(ip_text)
-            if ip.is_private or ip.is_loopback or ip.is_link_local \
-                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            # Round 7: is_private misses CGNAT shared space
+            # (100.64.0.0/10, incl. cloud metadata 100.100.100.200);
+            # only globally routable addresses may be probed.
+            if not ip.is_global or ip.is_private or ip.is_loopback \
+                    or ip.is_link_local or ip.is_reserved \
+                    or ip.is_multicast or ip.is_unspecified:
                 raise PermissionError(
                     "blocked: probe resolves to non-public address")
     return ips[0]
@@ -994,12 +1065,45 @@ def _probe_http(url, headers=None, timeout=5):
         conn = _PinnedHTTPSConnection(ip, port, parsed.hostname, timeout)
     else:
         conn = http.client.HTTPConnection(ip, port, timeout=timeout)
+    # Round 7: bound TOTAL probe time, not just per-recv idle time. A
+    # slow-trickle server (1 byte just inside each socket timeout)
+    # otherwise holds a done-claim worker indefinitely. A timer shuts
+    # the socket down at the deadline, interrupting any blocked read.
+    deadline = time.monotonic() + timeout
+    timer = None
     try:
+        conn.connect()
+        def _expire():
+            try:
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()),
+                                _expire)
+        timer.daemon = True
+        timer.start()
+        if getattr(conn, "sock", None) is not None:
+            conn.sock.settimeout(max(0.01, deadline - time.monotonic()))
         conn.request("GET", path, headers=hdrs)
         resp = conn.getresponse()
-        body = resp.read(1048576 + 1)
-        return resp.status, body
+        chunks, total = [], 0
+        while total <= 1048576:
+            if time.monotonic() > deadline:
+                raise TimeoutError("probe deadline exceeded")
+            if getattr(conn, "sock", None) is not None:
+                conn.sock.settimeout(
+                    max(0.01, deadline - time.monotonic()))
+            chunk = resp.read(min(65536, 1048577 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return resp.status, b"".join(chunks)
     finally:
+        if timer is not None:
+            timer.cancel()
         conn.close()
 
 
@@ -1015,6 +1119,15 @@ def _run_verification_check(check: dict) -> dict:
             ok = os.path.exists(check["path"])
             return {**check, "passed": ok, "observed": "exists" if ok else "missing"}
         if kind == "file_contains":
+            # Round 7: only regular files. Opening a FIFO/device blocks
+            # the done-claim worker until a writer appears (forever).
+            try:
+                mode_bits = os.stat(check["path"]).st_mode
+            except OSError:
+                return {**check, "passed": False, "observed": "missing"}
+            if not _stat.S_ISREG(mode_bits):
+                return {**check, "passed": False,
+                        "observed": "not a regular file"}
             needle = str(check["contains"])
             ok = False
             with open(check["path"], encoding="utf-8", errors="replace") as fh:
@@ -1069,7 +1182,7 @@ def done_claim(request: Request, contract_id: str, agent_id: str,
     Tripwr. The agent's word alone never completes a contract.
     """
     check_auth_failures(request, agent_id)
-    check_rate_limit(request, "agent", agent_id)
+    check_rate_limit(request, "agent", agent_id, include_agent=False)
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT client_secret_hash, status FROM agents WHERE agent_id = ?", (agent_id,))
@@ -1080,6 +1193,7 @@ def done_claim(request: Request, contract_id: str, agent_id: str,
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
+        check_rate_limit(request, "agent", agent_id, include_ip=False)
         cursor.execute("SELECT * FROM task_contracts WHERE contract_id = ?", (contract_id,))
         row = cursor.fetchone()
         contract = dict(row) if row else None
@@ -1161,17 +1275,41 @@ def contract_receipt(contract_id: str, admin_key: str = Depends(verify_admin)):
         verdicts = [{**dict(r), "checks": json.loads(r["checks"])} for r in cursor.fetchall()]
         # Only this job's window: unrelated claims/events from other jobs
         # must not be signed into this contract's receipt.
+        claims_total = cursor.execute(
+            "SELECT COUNT(*) FROM resource_claims WHERE agent_id = ?"
+            " AND created_at >= ?",
+            (contract["agent_id"], contract["created_at"])).fetchone()[0]
         cursor.execute("SELECT claim_id, resource, intent, mode, status, created_at, expires_at"
                        " FROM resource_claims WHERE agent_id = ? AND created_at >= ?"
-                       " ORDER BY created_at",
+                       " ORDER BY created_at LIMIT 1000",
                        (contract["agent_id"], contract["created_at"]))
         claims = [dict(r) for r in cursor.fetchall()]
         window_start = datetime.datetime.fromtimestamp(
             contract["created_at"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        cursor.execute("SELECT event_type, outcome, scope, description, timestamp FROM audit_logs"
-                       " WHERE agent_id = ? AND timestamp >= ? ORDER BY id DESC LIMIT 100",
-                       (contract["agent_id"], window_start))
-        events = [dict(r) for r in cursor.fetchall()][::-1]
+        # Round 7: a receipt must never silently drop evidence. The old
+        # latest-100 window let an agent bury a denial under 100 benign
+        # events. Denied events are always included (up to the cap),
+        # totals are signed in, and truncation is flagged explicitly.
+        events_total = cursor.execute(
+            "SELECT COUNT(*) FROM audit_logs WHERE agent_id = ?"
+            " AND timestamp >= ?",
+            (contract["agent_id"], window_start)).fetchone()[0]
+        cursor.execute(
+            "SELECT id, event_type, outcome, scope, description, timestamp"
+            " FROM audit_logs WHERE agent_id = ? AND timestamp >= ?"
+            " AND outcome = 'denied' ORDER BY id LIMIT 1000",
+            (contract["agent_id"], window_start))
+        by_id = {r["id"]: dict(r) for r in cursor.fetchall()}
+        cursor.execute(
+            "SELECT id, event_type, outcome, scope, description, timestamp"
+            " FROM audit_logs WHERE agent_id = ? AND timestamp >= ?"
+            " ORDER BY id DESC LIMIT 1000",
+            (contract["agent_id"], window_start))
+        for r in cursor.fetchall():
+            by_id.setdefault(r["id"], dict(r))
+        events = [by_id[k] for k in sorted(by_id)][:2000]
+        for e in events:
+            e.pop("id", None)
     receipt = {
         "receipt_version": 1,
         "issuer": "Markovski Systems — Agent Referee",
@@ -1179,7 +1317,11 @@ def contract_receipt(contract_id: str, admin_key: str = Depends(verify_admin)):
         "contract": contract,
         "verdicts": verdicts,
         "resource_claims": claims,
+        "resource_claims_total": claims_total,
+        "resource_claims_truncated": claims_total > len(claims),
         "audit_events": events,
+        "audit_events_total": events_total,
+        "audit_events_truncated": events_total > len(events),
         "final_status": contract["status"],
         "actions_used": contract["actions_used"],
         "max_actions": contract["max_actions"],
@@ -1370,7 +1512,22 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
     resource forever.
     """
     check_auth_failures(request, claim.agent_id)
-    check_rate_limit(request, "claims", claim.agent_id)
+    check_rate_limit(request, "claims", claim.agent_id, include_agent=False)
+    with get_db() as _conn:
+        _row = _conn.execute(
+            "SELECT status, client_secret_hash FROM agents WHERE agent_id = ?",
+            (claim.agent_id,)).fetchone()
+    _stored = _row["client_secret_hash"] if _row and _row["client_secret_hash"] else _DUMMY_SECRET_HASH
+    if not _row or not hmac.compare_digest(hash_agent_secret(agent_secret), _stored):
+        record_auth_failure(request, claim.agent_id)
+        log_audit_event(claim.agent_id, "agent_auth_failed",
+                        "Invalid agent credentials on claim.",
+                        outcome="denied",
+                        details={"reason": "invalid_agent_secret",
+                                 "authenticated": False})
+        raise HTTPException(status_code=403, detail="Invalid agent credentials.")
+    if _row["status"] != "active":
+        raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
     claim.resource = _normalize_resource(claim.resource)
     if claim.mode is None:
         claim.mode = _infer_mode(claim.intent)
@@ -1412,6 +1569,7 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
+        check_rate_limit(request, "claims", claim.agent_id, include_ip=False)
         cursor.execute(
             "UPDATE resource_claims SET status='expired' WHERE status='active' AND expires_at <= ?", (now,))
         cursor.execute(
@@ -1507,7 +1665,7 @@ def claim_heartbeat(request: Request, claim_id: str, agent_id: str, ttl_seconds:
     """Renew a claim while the agent is alive. No heartbeat = claim lapses
     at expiry, so a crashed/long session cannot hold a resource forever."""
     check_auth_failures(request, agent_id)
-    check_rate_limit(request, "agent", agent_id)
+    check_rate_limit(request, "agent", agent_id, include_agent=False)
     if ttl_seconds < 10 or ttl_seconds > 86400:
         raise HTTPException(status_code=400, detail="ttl_seconds must be between 10 and 86400.")
     now = time.time()
@@ -1521,6 +1679,7 @@ def claim_heartbeat(request: Request, claim_id: str, agent_id: str, ttl_seconds:
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
+        check_rate_limit(request, "agent", agent_id, include_ip=False)
         cursor.execute(
             "UPDATE resource_claims SET expires_at = ? WHERE claim_id = ?"
             " AND agent_id = ? AND status = 'active' AND expires_at > ?",
@@ -1535,7 +1694,7 @@ def claim_heartbeat(request: Request, claim_id: str, agent_id: str, ttl_seconds:
 def release_claim(request: Request, claim_id: str, agent_id: str, agent_secret: str = Security(agent_secret_header)):
     """Release a claim early (only the owning agent, with its own secret)."""
     check_auth_failures(request, agent_id)
-    check_rate_limit(request, "agent", agent_id)
+    check_rate_limit(request, "agent", agent_id, include_agent=False)
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT client_secret_hash, status FROM agents WHERE agent_id = ?", (agent_id,))
@@ -1546,6 +1705,7 @@ def release_claim(request: Request, claim_id: str, agent_id: str, agent_secret: 
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
+        check_rate_limit(request, "agent", agent_id, include_ip=False)
         cursor.execute(
             "UPDATE resource_claims SET status='released' WHERE claim_id = ? AND agent_id = ? AND status='active'",
             (claim_id, agent_id))

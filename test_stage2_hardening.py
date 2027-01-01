@@ -78,8 +78,10 @@ def test_legit_other_agent_unaffected(monkeypatch):
 
 
 def test_auth_failure_flood_blocked(monkeypatch):
-    monkeypatch.setenv("SCOPR_RATE_LIMIT_AUTH_FAILURE_PER_AGENT_PER_MINUTE", "2")
-    monkeypatch.setenv("SCOPR_RATE_LIMIT_AUTH_FAILURE_PER_IP_PER_MINUTE", "1000")
+    # Round 7: blocking is per-IP. A per-agent block keyed on the
+    # claimed (unauthenticated) agent_id let anyone lock a victim out.
+    monkeypatch.setenv("SCOPR_RATE_LIMIT_AUTH_FAILURE_PER_AGENT_PER_MINUTE", "1000")
+    monkeypatch.setenv("SCOPR_RATE_LIMIT_AUTH_FAILURE_PER_IP_PER_MINUTE", "2")
     _provision("rl_agent")
     codes = [_mint("rl_agent", "wrong").status_code for _ in range(4)]
     assert codes[:3] == [403, 403, 403]
@@ -142,8 +144,13 @@ def test_probe_pins_checked_ip_no_second_resolution():
     seen = {}
 
     class FakeConn:
+        sock = None
+
         def __init__(self, ip, port, timeout=None):
             seen["ip"] = ip
+
+        def connect(self):
+            pass
 
         def request(self, method, path, headers=None):
             seen["host"] = headers["Host"]
@@ -152,7 +159,13 @@ def test_probe_pins_checked_ip_no_second_resolution():
             class R:
                 status = 200
 
+                def __init__(self):
+                    self._sent = False
+
                 def read(self, n=-1):
+                    if self._sent:
+                        return b""
+                    self._sent = True
                     return b"ok"
             return R()
 

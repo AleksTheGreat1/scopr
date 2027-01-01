@@ -127,9 +127,16 @@ class ScoprClient:
         endpoint: str,
         payload: Optional[dict] = None,
     ) -> dict:
+        # Round 7: reject traversal/query/fragment smuggling. The bearer
+        # token (and PoP signature over the raw endpoint) must only ever
+        # go to the exact local path the caller named — "/../agents/…",
+        # "/%2e%2e/…" or "/oauth/verify?agent_id=…" are not that path.
+        from urllib.parse import unquote as _unquote
         if (not isinstance(endpoint, str) or not endpoint.startswith("/")
                 or endpoint.startswith("//") or "\\" in endpoint
-                or "://" in endpoint):
+                or "://" in endpoint or "?" in endpoint or "#" in endpoint
+                or any(ch.isspace() or ord(ch) < 32 for ch in endpoint)
+                or ".." in _unquote(endpoint).split("/")):
             raise ValueError("endpoint must be a local path like '/resource/...'")
         token = self._cached_tokens.get((agent_id, scope))
         if not token:
