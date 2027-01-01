@@ -26,8 +26,7 @@ def _serve(argv):
                "Examples: scopr --port 8000 | scopr quickstart")
     parser.add_argument("--host", default=os.getenv("SCOPR_HOST", "127.0.0.1"),
                         help="bind host (env SCOPR_HOST, default 127.0.0.1)")
-    parser.add_argument("--port", type=int,
-                        default=int(os.getenv("SCOPR_PORT", "8000")),
+    parser.add_argument("--port", type=int, default=None,
                         help="bind port (env SCOPR_PORT, default 8000)")
     parser.add_argument("--db", default=os.getenv("SCOPR_DB_PATH"),
                         help="SQLite database path (env SCOPR_DB_PATH; "
@@ -35,6 +34,21 @@ def _serve(argv):
     parser.add_argument("--version", action="version",
                         version=f"scopr {__version__}")
     args = parser.parse_args(argv)
+    if args.port is None:
+        try:
+            args.port = int(os.getenv("SCOPR_PORT", "8000"))
+        except ValueError:
+            print("scopr: SCOPR_PORT must be an integer port number.",
+                  file=sys.stderr)
+            return 2
+    if not 1 <= args.port <= 65535:
+        print("scopr: --port must be between 1 and 65535.", file=sys.stderr)
+        return 2
+    import re as _re
+    if not _re.fullmatch(r"[A-Za-z0-9._\[\]:-]+", args.host or ""):
+        print("scopr: --host must be a hostname or IP address.",
+              file=sys.stderr)
+        return 2
 
     missing = [name for name in ("SCOPR_JWT_SECRET", "SCOPR_ADMIN_KEY")
                if not os.getenv(name)]
@@ -52,6 +66,19 @@ def _serve(argv):
         # Must be set before scopr.server.main is imported (it reads the
         # env var at import time and creates the DB there).
         os.environ["SCOPR_DB_PATH"] = os.path.abspath(args.db)
+
+    # Preflight import: a corrupt DB, unwritable DB path or weak/
+    # shared keys otherwise surface as a raw uvicorn import
+    # traceback. Fail closed with the remedy, no stack trace.
+    try:
+        import scopr.server.main  # noqa: F401
+    except Exception as exc:
+        print(f"scopr: refusing to start — {exc}\n"
+              "Check SCOPR_JWT_SECRET/SCOPR_ADMIN_KEY strength and "
+              "that the database path is a writable SQLite file "
+              "(restore from backup if it is corrupted).",
+              file=sys.stderr)
+        return 1
 
     import uvicorn
     uvicorn.run("scopr.server.main:app", host=args.host, port=args.port)

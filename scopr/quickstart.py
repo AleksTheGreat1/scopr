@@ -26,6 +26,7 @@ is optional here: point it at Scopr's audit log to watch for claim
 conflicts, false done-claims and other sabotage signals.
 """
 import argparse
+import hashlib
 import json
 import os
 import secrets
@@ -40,6 +41,127 @@ def _free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+# Env vars that must never leak from the operator's shell into the
+# throwaway quickstart server: a short SCOPR_AUDIT_SIGNING_KEY or
+# SCOPR_RATE_LIMIT_*=1 in the environment used to crash / 429 the demo,
+# and a real SCOPR_ALLOW_PRIVATE_PROBES / GITHUB_TOKEN has no business
+# in a demo child process. Everything SCOPR_*/WITNESR_* is dropped and
+# only the throwaway values below are set.
+_DROP_ENV_PREFIXES = ("SCOPR_", "WITNESR_")
+_DROP_ENV_NAMES = frozenset({"GITHUB_TOKEN", "GH_TOKEN"})
+
+
+def _child_env(workdir, admin_key, environ=None):
+    """Sanitized environment for the quickstart server subprocess."""
+    env = {k: v for k, v in (os.environ if environ is None
+                             else environ).items()
+           if not k.startswith(_DROP_ENV_PREFIXES)
+           and k not in _DROP_ENV_NAMES}
+    env.update(
+        SCOPR_JWT_SECRET=secrets.token_urlsafe(48),
+        SCOPR_ADMIN_KEY=admin_key,
+        SCOPR_DB_PATH=os.path.join(workdir, "scopr.db"),
+        SCOPR_AUDIT_STDOUT="false")
+    return env
+
+
+def seal_receipt(ledger, receipt, contract_id=None):
+    """Seal a Scopr receipt in Witnesr; return (entry, by_reference).
+
+    A receipt can exceed Witnesr's 64 KiB payload cap or contain text
+    Witnesr rejects (bidi/format characters, a "__proto__" key). Rather
+    than crash the loop or silently drop the evidence, fall back to
+    sealing a digest reference: SHA-256 of the canonical receipt JSON,
+    its byte length, and why it was not sealed verbatim. Anyone holding
+    the original receipt can recompute the digest and match it against
+    the sealed entry; the receipt itself must be retained alongside.
+    """
+    try:
+        return ledger.append("receipt", receipt, contract_id), False
+    except (ValueError, TypeError) as exc:
+        body = json.dumps(receipt, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False, allow_nan=False)
+        raw = body.encode("utf-8", "surrogatepass")
+        reference = {
+            "sealed_by_reference": True,
+            "receipt_digest_sha256": hashlib.sha256(raw).hexdigest(),
+            "receipt_bytes": len(raw),
+            "reason": ("receipt_too_large" if len(raw) > 64 * 1024
+                       else "receipt_rejected"),
+            "detail": str(exc)[:200],
+        }
+        return ledger.append("receipt", reference, contract_id), True
+
+
+class _ServerStartError(RuntimeError):
+    """Quickstart server failed to start (message is user-facing)."""
+
+
+def _start_server(workdir, env, log_path, attempts=5, popen=None,
+                  get_health=None, timeout=30):
+    """Start the server on a free port, retrying port races.
+
+    _free_port() is inherently TOCTOU: another process can grab the
+    port before the child binds, and that impostor might even answer
+    /health. So a healthy response only counts while our child is
+    still alive (checked again after a short settle), and a child
+    that dies with a bind conflict is retried on a fresh port.
+    Returns (server, base_url); raises _ServerStartError cleanly.
+    """
+    if popen is None:
+        popen = subprocess.Popen
+    if get_health is None:
+        import requests
+        get_health = lambda url: requests.get(url, timeout=2)  # noqa: E731
+    last_tail = ""
+    for attempt in range(attempts):
+        port = _free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        with open(log_path, "a") as log:
+            server = popen(
+                [sys.executable, "-m", "scopr.cli", "serve",
+                 "--host", "127.0.0.1", "--port", str(port)],
+                env=env, stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.time() + timeout
+        bind_conflict = False
+        while True:
+            if server.poll() is not None:
+                try:
+                    last_tail = open(log_path).read()[-2000:]
+                except OSError:
+                    last_tail = ""
+                low = last_tail.lower()
+                bind_conflict = any(s in low for s in (
+                    "address already in use", "errno 98", "eaddrinuse"))
+                break
+            try:
+                if get_health(base_url + "/health").ok:
+                    time.sleep(0.25)  # settle: impostor answering while
+                    if server.poll() is None:  # our child dies binding
+                        return server, base_url
+                    bind_conflict = True
+                    break
+            except Exception:
+                pass  # not up yet (connection refused etc.)
+            if time.time() > deadline:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except Exception:
+                    server.kill()
+                raise _ServerStartError(
+                    f"Scopr server did not start in {timeout}s; "
+                    f"see {log_path}")
+            time.sleep(0.2)
+        if not bind_conflict:
+            raise _ServerStartError(
+                "Scopr server exited early; see "
+                f"{log_path}" + (":\n" + last_tail if last_tail else ""))
+        # else: lost the port race — retry on a fresh port.
+    raise _ServerStartError(
+        f"could not find a free port after {attempts} attempts; "
+        f"see {log_path}")
 
 
 def _step(n, title):
@@ -66,39 +188,17 @@ def run_quickstart(argv=None):
 
     started = time.time()
     workdir = tempfile.mkdtemp(prefix="referee-quickstart-")
-    port = _free_port()
-    base_url = f"http://127.0.0.1:{port}"
     admin_key = secrets.token_urlsafe(32)
-    env = dict(os.environ,
-               SCOPR_JWT_SECRET=secrets.token_urlsafe(48),
-               SCOPR_ADMIN_KEY=admin_key,
-               SCOPR_DB_PATH=os.path.join(workdir, "scopr.db"),
-               SCOPR_AUDIT_STDOUT="false")
+    env = _child_env(workdir, admin_key)
     log_path = os.path.join(workdir, "scopr-server.log")
     print("Agent Referee quickstart — Scopr authorizes, Witnesr proves.")
     print(f"Temp workspace: {workdir}")
-
-    with open(log_path, "w") as log:
-        server = subprocess.Popen(
-            [sys.executable, "-m", "scopr.cli", "serve",
-             "--host", "127.0.0.1", "--port", str(port)],
-            env=env, stdout=log, stderr=subprocess.STDOUT)
     try:
-        # Wait for the server to answer /health.
-        deadline = time.time() + 30
-        while True:
-            if server.poll() is not None:
-                tail = open(log_path).read()[-2000:]
-                raise RuntimeError(f"Scopr server exited early:\n{tail}")
-            try:
-                if requests.get(base_url + "/health", timeout=2).ok:
-                    break
-            except requests.RequestException:
-                pass
-            if time.time() > deadline:
-                raise RuntimeError("Scopr server did not start in 30s; "
-                                   f"see {log_path}")
-            time.sleep(0.2)
+        server, base_url = _start_server(workdir, env, log_path)
+    except _ServerStartError as exc:
+        print(f"scopr quickstart: {exc}", file=sys.stderr)
+        return 1
+    try:
         print(f"Scopr server up at {base_url} (temp DB, throwaway keys)")
 
         admin = ScoprClient(base_url=base_url)
@@ -173,7 +273,12 @@ def run_quickstart(argv=None):
                        "holder": "agent_a", "challenger": "agent_b"},
                       contract_id)
         ledger.append("verdict", verdict, contract_id)
-        ledger.append("receipt", receipt, contract_id)
+        _entry, by_reference = seal_receipt(ledger, receipt,
+                                            contract_id)
+        if by_reference:
+            print("  receipt sealed by digest reference "
+                  "(too large / rejected verbatim; keep the "
+                  "original receipt with the pack)")
         ok, problems = ledger.verify()
         assert ok, problems
         print(f"  3 entries hash-chained + Ed25519-signed; chain VALID")
@@ -197,6 +302,9 @@ def run_quickstart(argv=None):
               "audit log:\n  pip install "
               "git+https://github.com/markovskisystems/tripwr.git")
         return 0
+    except Exception as exc:  # clean error, no traceback for demo users
+        print(f"scopr quickstart failed: {exc}", file=sys.stderr)
+        return 1
     finally:
         server.terminate()
         try:

@@ -5,12 +5,35 @@
 import contextlib
 import functools
 import inspect
+import math
 from typing import Any, Callable, Dict, Optional, Tuple
 import requests
 import base64
 import secrets as _secrets
 import time
-from urllib.parse import quote as _quote
+from urllib.parse import quote as _quote, urlparse as _urlparse
+
+
+def _validate_timeout(timeout):
+    """Reject timeout misuse at construction, not mid-flight.
+
+    timeout=None (requests: wait forever), 0, negative, inf/nan and
+    strings were all accepted and only blew up -- or hung the agent
+    forever on a stalled server -- at first request. A hung referee
+    client is a hung agent; fail fast with a clear error instead.
+    Accepts a positive finite number or (connect, read) tuple."""
+    def _ok(value):
+        return isinstance(value, (int, float)) \
+            and not isinstance(value, bool) \
+            and math.isfinite(value) and value > 0
+    if _ok(timeout):
+        return timeout
+    if isinstance(timeout, tuple) and len(timeout) == 2 \
+            and all(_ok(v) for v in timeout):
+        return timeout
+    raise ValueError(
+        "timeout must be a positive finite number of seconds "
+        "(or a (connect, read) tuple); None/0/inf would hang forever")
 
 
 def generate_pop_keypair():
@@ -55,21 +78,73 @@ class ScoprClient:
         admin_key: Optional[str] = None,
         pop_private_key: Optional[str] = None,
     ):
+        # Reject credential-bearing / ambiguous base URLs: userinfo
+        # (http://expected@evil/), query and fragment have no place in
+        # an authority endpoint that receives agent/admin secrets.
+        _parsed = _urlparse(base_url) if isinstance(base_url, str) else None
+        try:
+            _port_ok = _parsed is not None and (
+                _parsed.port is None or 1 <= _parsed.port <= 65535)
+        except ValueError:
+            _port_ok = False
+        if not _port_ok or _parsed.scheme not in ("http", "https") \
+                or not _parsed.hostname or _parsed.username \
+                or _parsed.password or _parsed.query or _parsed.fragment:
+            raise ValueError(
+                "base_url must be http(s)://host[:port][/path] with no "
+                "credentials, query or fragment")
         self.base_url = base_url.rstrip("/")
         self.agent_secret = agent_secret
+        if pop_private_key is not None:
+            # Validate now: a malformed key previously raised a raw
+            # binascii/ValueError from inside the first verify call.
+            try:
+                _raw = base64.b64decode(pop_private_key, validate=True)
+            except Exception:
+                _raw = b""
+            if len(_raw) != 32:
+                raise ValueError(
+                    "pop_private_key must be base64 of 32 raw Ed25519 "
+                    "private-key bytes (see generate_pop_keypair)")
         self.pop_private_key = pop_private_key
-        self.timeout = timeout
+        self.timeout = _validate_timeout(timeout)
         # Deprecated (pre-v0.3.0): accepted for compatibility but never sent.
         # Token minting now requires the per-agent secret.
         self._deprecated_admin_key = admin_key
-        self._cached_tokens: Dict[Tuple[str, str], str] = {}
+        self._cached_tokens: Dict[Tuple[str, str, Optional[str]], str] = {}
         self.session = requests.Session()
 
     def _detail(self, response) -> str:
+        # Truncated: a compromised/misbehaving endpoint returning a
+        # multi-MB error body must not land whole in exceptions/logs.
         try:
-            return response.json().get("detail", response.text)
+            detail = response.json().get("detail", response.text)
         except Exception:
-            return response.text
+            detail = response.text
+        return str(detail)[:500]
+
+    def _post_retry_429(self, url, timeout=None, **kwargs):
+        """POST with bounded retry on 429 only.
+
+        Only for calls where a 429 provably means 'not applied'
+        (done-claim concurrency bound, heartbeat, release): the
+        server rejects before reserving/applying anything, so a
+        retry cannot double-apply. Never used for claim creation or
+        token verify, where a retry could duplicate work or spend
+        contract budget twice. Retry-After is honoured but capped;
+        at most 3 attempts total."""
+        for attempt in range(3):
+            response = self.session.post(
+                url, timeout=self.timeout if timeout is None else timeout,
+                allow_redirects=False, **kwargs)
+            if response.status_code != 429 or attempt == 2:
+                return response
+            try:
+                delay = float(response.headers.get("Retry-After", 1))
+            except (TypeError, ValueError, AttributeError):
+                delay = 1.0
+            time.sleep(max(0.05, min(delay, 5.0)))
+        return response  # pragma: no cover
 
     def get_token(self, agent_id: str, scope: str, expires_in_minutes: int = 15, contract_id: str | None = None) -> str:
         if not self.agent_secret:
@@ -92,17 +167,69 @@ class ScoprClient:
         if response.status_code != 200:
             raise PermissionError(f"Scopr Auth Failed: {self._detail(response)}")
 
-        data = response.json()
-        token = data["access_token"]
-        self._cached_tokens[(agent_id, scope)] = token
+        try:
+            token = response.json()["access_token"]
+        except Exception:
+            token = None
+        if not isinstance(token, str) or not token:
+            raise PermissionError(
+                "Scopr Auth Failed: malformed token response from server")
+        # Cache key includes contract: a token minted under contract A
+        # must never be reused (spending A's budget) for other work.
+        self._cached_tokens[(agent_id, scope, contract_id)] = token
         return token
+
+    def _cached_token_fresh(self, agent_id, scope, contract_id=None):
+        """Cached token if it still has >30s of life, else None.
+
+        The cache previously never checked expiry: execute_action
+        POSTed the action with a dead token first (a doomed,
+        potentially non-idempotent request) and only then reminted.
+        exp is read unverified -- it only decides cache freshness;
+        the server still verifies the token itself."""
+        token = self._cached_tokens.get((agent_id, scope, contract_id))
+        if not token:
+            return None
+        try:
+            import jwt as _jwt
+            exp = _jwt.decode(token, options={
+                "verify_signature": False, "verify_exp": False})["exp"]
+            if not isinstance(exp, (int, float)) \
+                    or exp - time.time() <= 30:
+                return None
+        except Exception:
+            return None
+        return token
+
+    def get_token_cached(self, agent_id: str, scope: str,
+                         expires_in_minutes: int = 15,
+                         contract_id: str | None = None) -> str:
+        """Reuse a fresh cached token instead of minting per call.
+
+        protect()/McpGuard minting on every tool call burns the
+        per-agent mint rate limit (300/min) under sustained load and
+        churns the audit log; the token is still verified server-side
+        on every use, so caching weakens nothing."""
+        token = self._cached_token_fresh(agent_id, scope, contract_id)
+        if token:
+            return token
+        return self.get_token(agent_id, scope,
+                              expires_in_minutes=expires_in_minutes,
+                              contract_id=contract_id)
 
     def _pop_headers(self, method: str, path: str, token: str) -> dict:
         """Sign METHOD\nPATH\nJTI\nTIMESTAMP\nNONCE with the agent's key."""
         if not self.pop_private_key:
             return {}
         import jwt as _jwt
-        jti = _jwt.decode(token, options={"verify_signature": False})["jti"]
+        try:
+            jti = _jwt.decode(
+                token, options={"verify_signature": False,
+                                "verify_exp": False})["jti"]
+        except Exception:
+            raise PermissionError(
+                "Scopr Verification Failed: malformed token "
+                "(cannot sign proof-of-possession)")
         ts = int(time.time())
         nonce = _secrets.token_urlsafe(16)
         message = f"{method}\n{path}\n{jti}\n{ts}\n{nonce}".encode()
@@ -131,6 +258,7 @@ class ScoprClient:
         scope: str,
         endpoint: str,
         payload: Optional[dict] = None,
+        contract_id: Optional[str] = None,
     ) -> dict:
         # Round 7: reject traversal/query/fragment smuggling. The bearer
         # token (and PoP signature over the raw endpoint) must only ever
@@ -147,9 +275,9 @@ class ScoprClient:
                        or ch == "\\" for ch in _decoded)
                 or ".." in _decoded.split("/")):
             raise ValueError("endpoint must be a local path like '/resource/...'")
-        token = self._cached_tokens.get((agent_id, scope))
+        token = self._cached_token_fresh(agent_id, scope, contract_id)
         if not token:
-            token = self.get_token(agent_id, scope)
+            token = self.get_token(agent_id, scope, contract_id=contract_id)
 
         headers = {"Authorization": f"Bearer {token}", **self._pop_headers("POST", endpoint, token)}
         url = f"{self.base_url}{endpoint}"
@@ -157,22 +285,25 @@ class ScoprClient:
         res = self.session.post(url, headers=headers, json=payload or {}, timeout=self.timeout, allow_redirects=False)
 
         if res.status_code == 401:
-            token = self.get_token(agent_id, scope)
+            token = self.get_token(agent_id, scope, contract_id=contract_id)
             headers = {"Authorization": f"Bearer {token}", **self._pop_headers("POST", endpoint, token)}
             res = self.session.post(url, headers=headers, json=payload or {}, timeout=self.timeout, allow_redirects=False)
 
         if res.status_code != 200:
-            raise RuntimeError(f"Action blocked by Scopr policy: {res.text}")
+            raise RuntimeError(
+                f"Action blocked by Scopr policy: {self._detail(res)}")
 
         return res.json()
 
-    def protect(self, agent_id: str, scope: str):
+    def protect(self, agent_id: str, scope: str,
+                contract_id: Optional[str] = None):
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             sig = inspect.signature(func)
 
             @functools.wraps(func)
             def wrapper(*args: Any, **kwargs: Any) -> Any:
-                token = self.get_token(agent_id, scope)
+                token = self.get_token_cached(agent_id, scope,
+                                              contract_id=contract_id)
                 verified = self.verify_token(token)
 
                 # Defence in depth: never run the tool unless the verified
@@ -220,11 +351,10 @@ class ScoprClient:
         return response.json()
 
     def release_claim(self, agent_id: str, claim_id: str) -> dict:
-        response = self.session.post(
+        response = self._post_retry_429(
             f"{self.base_url}/claims/{_quote(claim_id, safe='')}/release",
             params={"agent_id": agent_id},
             headers={"X-Agent-Secret": self.agent_secret},
-            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code != 200:
             raise RuntimeError(f"Scopr claim release failed: {self._detail(response)}")
@@ -233,11 +363,10 @@ class ScoprClient:
     def heartbeat_claim(self, agent_id: str, claim_id: str,
                         ttl_seconds: int = 900) -> dict:
         """Renew a claim while working. No heartbeat = claim lapses."""
-        response = self.session.post(
+        response = self._post_retry_429(
             f"{self.base_url}/claims/{_quote(claim_id, safe='')}/heartbeat",
             params={"agent_id": agent_id, "ttl_seconds": ttl_seconds},
             headers={"X-Agent-Secret": self.agent_secret},
-            timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code != 200:
             raise RuntimeError(f"Scopr heartbeat failed: {self._detail(response)}")
@@ -253,10 +382,20 @@ class ScoprClient:
         """
         granted = self.claim_resource(agent_id, resource, intent,
                                       mode=mode, ttl_seconds=ttl_seconds)
+        body_error = None
         try:
             yield granted
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
+            body_error = exc
+            raise
         finally:
-            self.release_claim(agent_id, granted["claim_id"])
+            try:
+                self.release_claim(agent_id, granted["claim_id"])
+            except Exception:
+                if body_error is None:
+                    raise
+                # Release failure must not mask the real work error;
+                # the claim lapses at TTL if release truly failed.
 
     def create_contract(self, admin_key: str, agent_id: str, intent: str,
                         scopes: list, limits: dict | None = None,
@@ -272,12 +411,24 @@ class ScoprClient:
             raise RuntimeError(f"Scopr contract failed: {self._detail(response)}")
         return response.json()
 
-    def claim_done(self, agent_id: str, contract_id: str) -> dict:
-        """Claim the contract job is done; referee verifies against reality."""
-        response = self.session.post(
+    def claim_done(self, agent_id: str, contract_id: str,
+                   timeout=None) -> dict:
+        """Claim the contract job is done; referee verifies against reality.
+
+        Probes can take ~10s (20 checks, 5s each, 10-way parallel),
+        longer than the default 5s client timeout: a client-side
+        timeout does NOT cancel verification server-side, and
+        retrying burns another verdict slot. Pass timeout=30 for
+        contracts with slow HTTP probes. A 429 (concurrency bound)
+        is retried internally -- it is rejected before any verdict
+        slot is reserved, so it cannot double-apply."""
+        if timeout is not None:
+            _validate_timeout(timeout)
+        response = self._post_retry_429(
             f"{self.base_url}/contracts/{_quote(contract_id, safe='')}/done-claim",
+            timeout=timeout,
             params={"agent_id": agent_id},
-            headers={"X-Agent-Secret": self.agent_secret}, timeout=self.timeout, allow_redirects=False)
+            headers={"X-Agent-Secret": self.agent_secret})
         if response.status_code != 200:
             raise RuntimeError(f"Scopr done-claim failed: {self._detail(response)}")
         return response.json()

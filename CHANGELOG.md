@@ -1,5 +1,51 @@
 # Changelog
 
+## Suite v4.4 — 2027-01-01
+
+1-hour adversarial marathon: gerund intent, claim/revoke race,
+probe-spec disclosure, framing variants, syslog formats, Witnesr
+duplicate-key VALID, missing-DB VALID, quickstart env/port race.
+221->389 tests.
+
+## Unreleased — load/recovery marathon (Scopr + integration), 2027-01-01
+
+Local fixes awaiting approval, not published. Rate limiter runs on
+the monotonic clock (a backwards wall-clock step silently disabled
+it) and full-table prune/victim scans are bounded; audit stdout
+BrokenPipe no longer 500s committed work and audit DB inserts use a
+250ms busy timeout (a held write lock stalled every request 5s);
+DB lock/corruption is a 503 + Retry-After, not a bare 500; corrupt
+numeric rows (TEXT expiry/budget, far-future claim expiry, corrupt
+PoP key) fail closed instead of 500/block-forever; done-claims are
+globally concurrency-bounded (retryable 429 before reserving a
+verdict slot), check count re-capped at probe time, stale PENDING
+verdict reservations from crashes are reaped instead of bricking
+the contract; conflict lists capped with totals; revoked agents
+cannot accumulate contracts/scopes; huge query strings rejected
+pre-auth and large receipt bodies no longer parsed pre-auth; health
+is async so it cannot queue behind probe threads. SDK: timeout/PoP
+key misuse rejected at construction, expiry-aware token cache
+(protect/MCP no longer mint per call), bounded 429 retry only where
+429 provably means not-applied, claims() release failure no longer
+masks the work error, claim_done timeout override. MCP guard:
+async handlers, scope-map validation. CLI: corrupt DB/weak keys
+refuse cleanly, no traceback. Tests 148 -> 182.
+
+## Unreleased — adversarial marathon 2 (Scopr only), 2027-01-01
+
+Local fixes awaiting approval, not published. Gerund/noun write-verb
+forms (deleting/removal/migration) no longer hide in read claims;
+duplicate JSON/query keys rejected; NaN/Inf contract limits rejected
+(were created-then-500); corrupt contract rows fail closed (substring
+scopes, 500s); done-claim no longer echoes the probe spec (path/
+contains) to the agent, probes run concurrently, slow DNS is bounded
+by the probe deadline, port-0 probes rejected, agent revoked
+mid-probe no longer completes the contract; claim-vs-revoke race
+closed (BEGIN IMMEDIATE); weak/shared audit signing key refuses
+startup; rate-table full-scan CPU amplifier removed; SDK token cache
+keyed by contract, base_url validated; CLI config errors are clean.
+Tests 107 -> 141.
+
 ## Suite v4.3 — 2027-01-01
 
 20-minute adversarial marathon: Witnesr total-forgery (zero key)

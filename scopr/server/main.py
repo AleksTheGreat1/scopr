@@ -3,8 +3,9 @@
 # Commercial use requires a separate licence from the Licensor.
 
 from fastapi import FastAPI, HTTPException, Depends, Security, Request
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHeader
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 import sqlite3
 import jwt
 import datetime
@@ -26,6 +27,9 @@ import threading
 import http.client
 import ssl
 import stat as _stat
+import math
+import contextlib
+import concurrent.futures
 import html as _html
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
@@ -52,7 +56,28 @@ class _BodyLimitMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") != "http" or scope.get("method") in ("GET", "HEAD"):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        # Load/recovery marathon: an unbounded query string was parsed
+        # (parse_qsl) before auth on every request -- multi-MB query
+        # strings are pure CPU/memory. Legit queries are tiny (the
+        # longest legit value is a 512-char resource).
+        if len(scope.get("query_string", b"")) > 8192:
+            await self._reject(send, 0, status=414,
+                               detail="Query string too long.")
+            return
+        # Duplicate query keys are a parser differential (proxies/logs
+        # read the first value, FastAPI the last): agent_id=bb&agent_id=aa
+        # authenticated as aa. Legit clients never send duplicates.
+        _qs = urllib.parse.parse_qsl(
+            scope.get("query_string", b"").decode("utf-8", "replace"),
+            keep_blank_values=True)
+        if len({k for k, _v in _qs}) != len(_qs):
+            await self._reject(send, 0, status=422,
+                               detail="Duplicate query parameters are not allowed.")
+            return
+        if scope.get("method") in ("GET", "HEAD"):
             await self.app(scope, receive, send)
             return
         limit = (8 * 1024 * 1024 if scope.get("path") == "/receipts/verify"
@@ -84,14 +109,46 @@ class _BodyLimitMiddleware:
         # response. Reject at the edge, before parsing downstream.
         body = b"".join(m.get("body", b"") for m in messages
                         if m.get("type") == "http.request")
-        if b"\\u" in body.lower():
+        # Load/recovery marathon: parsing + walking a multi-MB
+        # /receipts/verify body here ran BEFORE admin auth, so an
+        # unauthenticated 4MB flat JSON list cost ~0.5s CPU per
+        # request. Bodies over 256 KiB (only receipts can be) skip
+        # this pre-parse; verify_receipt re-checks surrogates/depth/
+        # node count itself after auth. Residual: duplicate keys in
+        # a >256 KiB receipt resolve last-wins, as in the handler.
+        if len(body) <= 256 * 1024 and \
+                body.strip().lstrip(b"\xef\xbb\xbf").strip()[:1] in (b"{", b"["):
+            # Duplicate JSON keys: same parser-differential class as
+            # duplicate query keys ({"agent_id":"aa","agent_id":"bb"}
+            # silently authenticated as bb). Reject before any handler.
+            class _DupKey(Exception):
+                pass
+
+            def _no_dups(pairs):
+                obj = {}
+                for k, v in pairs:
+                    if k in obj:
+                        raise _DupKey(k)
+                    obj[k] = v
+                return obj
+
             try:
-                parsed = json.loads(body)
+                parsed = json.loads(body, object_pairs_hook=_no_dups)
+            except _DupKey:
+                await self._reject(send, limit, status=422,
+                                   detail="Duplicate JSON keys are not allowed.")
+                return
             except Exception:
                 parsed = None
             stack = [parsed]
+            _nodes = 0
             while stack:
                 obj = stack.pop()
+                _nodes += 1
+                if _nodes > 200000:
+                    await self._reject(send, limit, status=422,
+                                       detail="JSON body has too many values.")
+                    return
                 if isinstance(obj, str) and any(
                         0xD800 <= ord(ch) <= 0xDFFF for ch in obj):
                     await self._reject(send, limit, status=422,
@@ -122,6 +179,32 @@ class _BodyLimitMiddleware:
 
 app.add_middleware(_BodyLimitMiddleware)
 
+
+@app.exception_handler(sqlite3.OperationalError)
+async def _db_operational_error(request: Request, exc: sqlite3.OperationalError):
+    """DB lock/disk-full/read-only is a transient 503, not a bare 500.
+
+    Under a held write lock, claim/revoke previously waited out the
+    5s busy timeout and returned 'Internal Server Error' with no
+    retry signal -- clients (and the admin kill-switch) could not
+    tell 'retry in a second' from 'server broken'. The sqlite
+    message itself is not echoed (path/schema detail)."""
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database temporarily unavailable; retry shortly."},
+        headers={"Retry-After": "1"})
+
+
+@app.exception_handler(sqlite3.DatabaseError)
+async def _db_error(request: Request, exc: sqlite3.DatabaseError):
+    """Corrupt/unreadable DB at runtime: degraded 503, never a 500
+    stack or a fail-open. (Corruption at startup still refuses to
+    start -- see init_db / CLI preflight.)"""
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database unavailable; operator intervention required."},
+        headers={"Retry-After": "5"})
+
 JWT_SECRET = os.getenv("SCOPR_JWT_SECRET")
 ADMIN_KEY = os.getenv("SCOPR_ADMIN_KEY")
 # Structured JSON audit lines go to stdout (for SIEM/log ingestion) as well
@@ -137,6 +220,16 @@ if len(JWT_SECRET) < 32 or len(ADMIN_KEY) < 24 or JWT_SECRET == ADMIN_KEY:
     raise RuntimeError(
         "FATAL: SCOPR_JWT_SECRET must be >=32 chars, SCOPR_ADMIN_KEY "
         ">=24 chars, and the two must differ.")
+
+_AUDIT_SIGNING_KEY = os.getenv("SCOPR_AUDIT_SIGNING_KEY")
+if _AUDIT_SIGNING_KEY and (
+        len(_AUDIT_SIGNING_KEY) < 32
+        or _AUDIT_SIGNING_KEY in (JWT_SECRET, ADMIN_KEY)):
+    # A short/shared audit key makes the signed stream forgeable while
+    # looking trustworthy (Tripwr would accept attacker-written lines).
+    raise RuntimeError(
+        "FATAL: SCOPR_AUDIT_SIGNING_KEY, when set, must be >=32 chars "
+        "and differ from SCOPR_JWT_SECRET and SCOPR_ADMIN_KEY.")
 
 admin_key_header = APIKeyHeader(name="X-Admin-Key", auto_error=True)
 agent_secret_header = APIKeyHeader(name="X-Agent-Secret", auto_error=True)
@@ -159,6 +252,7 @@ agent_secret_header = APIKeyHeader(name="X-Agent-Secret", auto_error=True)
 _RATE_LOCK = threading.Lock()
 _RATE_COUNTERS: dict = {}
 _RATE_MAX_KEYS = 10000
+_RATE_LAST_PRUNE_WINDOW = -1
 _RATE_DEFAULTS = {  # bucket: (per-agent/min, per-IP/min); 0 = no limit
     "mint": (300, 6000),
     "claims": (600, 12000),
@@ -191,32 +285,57 @@ def _rate_effective(entry, now):
     if window == cur - 1:
         elapsed = now - cur * 60
         return count * (1 - elapsed / 60)
+    if window > cur:
+        # Entry from a "future" window (wall clock stepped back, or a
+        # stale test fixture): fail closed. Returning 0 here disabled
+        # the limiter entirely after a backwards clock step -- hits
+        # kept landing on the future entry and always read as 0.
+        return float(count + prev)
     return 0.0
 
 def _rate_hit(bucket, key, limit, now=None):
-    """Record one hit; return (allowed, effective_count)."""
+    """Record one hit; return (allowed, effective_count).
+
+    Windows run on the monotonic clock, not wall time: an NTP step
+    backwards previously froze every counter in a future window and
+    the limiter silently stopped limiting until wall time caught up.
+    """
     if limit <= 0:
         return True, 0
-    now = time.time() if now is None else now
+    now = time.monotonic() if now is None else now
     window = int(now // 60)
     with _RATE_LOCK:
-        if len(_RATE_COUNTERS) >= _RATE_MAX_KEYS:
-            # Prune windows that no longer contribute.
-            for k in [k for k, v in _RATE_COUNTERS.items()
-                      if v[0] < window - 1]:
-                del _RATE_COUNTERS[k]
-            if len(_RATE_COUNTERS) >= _RATE_MAX_KEYS \
-                    and (bucket, key) not in _RATE_COUNTERS:
+        if len(_RATE_COUNTERS) >= _RATE_MAX_KEYS \
+                and (bucket, key) not in _RATE_COUNTERS:
+            # Only a new key at a full table pays the prune/evict scan;
+            # scanning on every hit turned the cap into a CPU amplifier
+            # (10k-entry scan per request once the table filled).
+            # Load/recovery: prune at most once per window -- rotating
+            # fresh keys at a full current-window table otherwise paid
+            # the 10k prune scan on every single request.
+            global _RATE_LAST_PRUNE_WINDOW
+            if _RATE_LAST_PRUNE_WINDOW != window:
+                _RATE_LAST_PRUNE_WINDOW = window
+                for k in [k for k, v in _RATE_COUNTERS.items()
+                          if v[0] < window - 1]:
+                    del _RATE_COUNTERS[k]
+            if len(_RATE_COUNTERS) >= _RATE_MAX_KEYS:
                 # Marathon 2027: the old cap failed OPEN for new keys --
                 # fill 10k disposable auth-failure agent@IP keys and a
                 # fresh IP/agent was then never counted at all. Evict
                 # disposable/oldest entries to make room instead: losing
                 # one counter beats disabling the limiter entirely.
-                victims = [k for k in _RATE_COUNTERS
-                           if k[0] == "auth_failure"
-                           and k[1].startswith("agent:")]
-                victims += [k for k in _RATE_COUNTERS
-                            if k not in victims]
+                # Victim scan is bounded to the oldest 512 entries so a
+                # table with no disposable keys cannot force a full
+                # 10k scan per new key either.
+                victims = []
+                for i, k in enumerate(_RATE_COUNTERS):
+                    if i >= 512 or len(victims) >= 64:
+                        break
+                    if k[0] == "auth_failure" and k[1].startswith("agent:"):
+                        victims.append(k)
+                if not victims:
+                    victims = [next(iter(_RATE_COUNTERS))]
                 for k in victims[:max(1, len(_RATE_COUNTERS)
                                        - _RATE_MAX_KEYS + 1)]:
                     del _RATE_COUNTERS[k]
@@ -275,7 +394,7 @@ def check_rate_limit(request, bucket, agent_id=None,
                 detail={"verdict": "rate_limited", "bucket": bucket,
                         "message": "Too many requests. Retry after the "
                                    "current minute window."},
-                headers={"Retry-After": str(60 - int(time.time()) % 60)})
+                headers={"Retry-After": str(60 - int(time.monotonic()) % 60)})
 
 def record_auth_failure(request, agent_id=None):
     """Count a failed authentication; one audit event per window per key.
@@ -315,7 +434,7 @@ def check_auth_failures(request, agent_id=None):
     limit = _rate_limit("auth_failure", "IP")
     if limit <= 0:
         return
-    now = time.time()
+    now = time.monotonic()  # same clock as _rate_hit windows
     with _RATE_LOCK:
         entry = _RATE_COUNTERS.get(("auth_failure", f"ip:{ip}"))
         if entry and _rate_effective(entry, now) > limit:
@@ -386,14 +505,30 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.getenv("SCOPR_DB_PATH") or os.path.join(BASE_DIR, "scopr.db")
 
 
-def get_db():
-    conn = sqlite3.connect(DB_FILE)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
+@contextlib.contextmanager
+def get_db(busy_timeout_ms: int = 5000):
+    """Connection that is always closed.
+
+    sqlite3's own context manager commits/rolls back but never closes;
+    under load, unclosed connections (held alive by tracebacks/cycles)
+    exhaust file descriptors and pin WAL checkpoints. Semantics match
+    `with conn:` -- commit on success, rollback on exception -- plus a
+    deterministic close.
+    """
+    conn = sqlite3.connect(DB_FILE, timeout=busy_timeout_ms / 1000)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _ensure_column(conn, table: str, column: str, definition: str):
@@ -570,7 +705,9 @@ def log_audit_event(
         if isinstance(obj, str):
             return obj.encode("utf-8", "replace").decode("utf-8")[:512]
         if depth > 3:
-            return obj
+            # Was: returned untruncated -- a deeply nested list smuggled
+            # unbounded strings into stdout/SQLite audit records.
+            return "<truncated>"
         if isinstance(obj, dict):
             return {str(k)[:128]: _trunc_details(v, depth + 1)
                     for k, v in list(obj.items())[:50]}
@@ -605,9 +742,22 @@ def log_audit_event(
                   "sig": hmac.new(signing_key.encode("utf-8"), canonical,
                                   hashlib.sha256).hexdigest()}
     if os.getenv("SCOPR_AUDIT_STDOUT", "true").lower() not in ("0", "false", "no"):
-        print(json.dumps(record, separators=(",", ":")), flush=True)
+        try:
+            print(json.dumps(record, separators=(",", ":")), flush=True)
+        except (OSError, ValueError):
+            # BrokenPipe/closed stdout (log consumer died, pipe
+            # rotated): audit must never crash -- or 500 -- the flow
+            # it records. Previously a claim was committed to the DB
+            # and then reported as 500 because the audit print raised.
+            pass
     try:
-        with get_db() as conn:
+        # Short busy timeout: the DB copy is best-effort (stdout is
+        # the primary stream). With the default 5s, one held write
+        # lock stalled EVERY request 5s in its audit insert --
+        # including bad-admin-key rejections -- exhausting the
+        # threadpool. Trade-off: under sustained lock contention
+        # some events exist only in the stdout stream, not receipts.
+        with get_db(busy_timeout_ms=250) as conn:
             conn.execute(
                 "INSERT INTO audit_logs (event_id, agent_id, event_type, outcome, scope, description, details)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -641,8 +791,12 @@ def _reject_surrogates(value):
 
 
 def _valid_scope_text(scope: str) -> bool:
+    # Cf includes bidi overrides/zero-width: "crm\u202e:read" visually
+    # impersonates another scope in logs and approval prompts.
     return bool(scope) and len(scope) <= 128 and not _has_surrogate(scope) \
-        and all(ord(ch) > 32 and ord(ch) != 127 for ch in scope)
+        and all(ord(ch) > 32 and ord(ch) != 127
+                and unicodedata.category(ch) not in ("Cf", "Cc", "Cs")
+                for ch in scope)
 
 
 def _check_id_lengths(*values):
@@ -652,7 +806,36 @@ def _check_id_lengths(*values):
         raise HTTPException(status_code=400, detail="Identifier too long.")
 
 
+def _is_number(value) -> bool:
+    """True for a finite int/float DB value (not bool/str/None).
+
+    Load/recovery: corrupt rows with TEXT in REAL/INTEGER columns
+    (partial restore, manual edit, older schema) previously 500'd
+    mint/done-claim (str <= float) or, worse, compared as SQLite
+    TEXT > REAL so a claim with expires_at='never' blocked its
+    resource forever and 'lots' < 'many' passed a budget check.
+    Every numeric field read back from the DB is checked with this
+    before comparison; corrupt means fail closed, never 500."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) \
+        and math.isfinite(value)
+
+
+def _contract_numbers_ok(contract) -> bool:
+    if contract is None or not all(
+            _is_number(contract.get(field)) for field in
+            ("expires_at", "created_at", "actions_used", "max_actions")):
+        return False
+    # Range sanity: negative actions_used minted extra budget, and a
+    # far-future expiry (ttl is capped at 30 days at creation) is a
+    # corrupt row, not a long contract.
+    return contract["actions_used"] >= 0 \
+        and contract["max_actions"] >= 1 \
+        and 0 <= contract["expires_at"] - contract["created_at"] \
+        <= 31 * 86400
+
+
 class AgentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     agent_id: str = Field(..., min_length=1, max_length=128,
                           pattern=r"^[A-Za-z0-9][A-Za-z0-9_.@-]*$")
     owner_id: str = Field(..., min_length=1, max_length=128,
@@ -682,6 +865,7 @@ class AgentCreate(BaseModel):
 
 
 class ScopeGrant(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     scope: str = Field(..., min_length=1, max_length=128)
 
     @field_validator("scope")
@@ -694,12 +878,18 @@ class ScopeGrant(BaseModel):
 
 
 @app.get("/health")
-def health():
+async def health():
     """Liveness probe. Marathon 2027: a corrupt DB previously still
     reported ok while every auth flow 500'd -- report degraded (503)
-    for a genuinely unreadable database, but not for a transient lock."""
+    for a genuinely unreadable database, but not for a transient lock.
+
+    Async (not threadpool): under probe/DB-lock load every sync
+    worker thread can be busy for seconds, and a health check queued
+    behind them reads as 'server down' to orchestrators, which then
+    restart a merely busy referee. The sqlite check is capped at
+    50ms so it cannot stall the event loop meaningfully."""
     try:
-        conn = sqlite3.connect(DB_FILE, timeout=0.25)
+        conn = sqlite3.connect(DB_FILE, timeout=0.05)
         try:
             conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
         finally:
@@ -800,10 +990,20 @@ def grant_scope(agent_id: str, grant: ScopeGrant, admin_key: str = Depends(verif
     """Grant an additional scope to an existing agent (admin only)."""
     _check_id_lengths(agent_id)
     with get_db() as conn:
+        # BEGIN IMMEDIATE: count-then-insert cap check must not race a
+        # concurrent grant past the 200-scope cap.
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        cursor.execute("SELECT agent_id FROM agents WHERE agent_id = ?", (agent_id,))
-        if not cursor.fetchone():
+        cursor.execute("SELECT status FROM agents WHERE agent_id = ?", (agent_id,))
+        _agent_row = cursor.fetchone()
+        if not _agent_row:
             raise HTTPException(status_code=404, detail="Agent not found.")
+        if _agent_row["status"] != "active":
+            # A revoked agent must not quietly accumulate scopes that
+            # spring to life on reactivation. Reactivate first, then
+            # grant -- the operator sees both steps.
+            raise HTTPException(status_code=409,
+                                detail="Agent is revoked; reactivate before granting scopes.")
 
         # Marathon 2027: creation caps scopes at 100, but grants were
         # unbounded -- cap the total so scope storage stays bounded.
@@ -829,6 +1029,7 @@ def grant_scope(agent_id: str, grant: ScopeGrant, admin_key: str = Depends(verif
 
 
 class PopKeyRegister(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     public_key: str = Field(..., min_length=1, max_length=512)
 
     @field_validator("public_key")
@@ -991,7 +1192,11 @@ def generate_agent_token(
         with get_db() as conn:
             active = conn.execute(
                 "SELECT contract_id FROM task_contracts WHERE agent_id = ?"
-                " AND status = 'active' AND expires_at > ? LIMIT 1",
+                " AND status = 'active'"
+                # typeof guard: TEXT 'never' compares > any REAL in
+                # SQLite, so a corrupt expiry read as "active forever".
+                " AND typeof(expires_at) IN ('integer','real')"
+                " AND expires_at > ? LIMIT 1",
                 (agent_id, time.time())).fetchone()
         if active:
             log_audit_event(agent_id, "token_denied",
@@ -1007,9 +1212,18 @@ def generate_agent_token(
             cursor.execute("SELECT * FROM task_contracts WHERE contract_id = ?", (contract_id,))
             row = cursor.fetchone()
             contract = dict(row) if row else None
+        try:
+            _contract_scopes = json.loads(contract["scopes"]) if contract else []
+        except (ValueError, TypeError):
+            _contract_scopes = []
+        if not isinstance(_contract_scopes, list):
+            # A JSON string here made `in` a substring test:
+            # scopes='"xxcrm:readxx"' covered crm:read. Fail closed.
+            _contract_scopes = []
         if (not contract or contract["agent_id"] != agent_id or contract["status"] != "active"
+                or not _contract_numbers_ok(contract)
                 or contract["expires_at"] <= time.time()
-                or requested_scope not in json.loads(contract["scopes"])):
+                or requested_scope not in _contract_scopes):
             log_audit_event(agent_id, "token_denied", "Task contract does not cover this request.",
                             outcome="denied", scope=requested_scope,
                             details={"reason": "contract_not_covering", "contract_id": contract_id})
@@ -1031,7 +1245,21 @@ def generate_agent_token(
         payload["contract_id"] = contract["contract_id"]
         payload["contract_hash"] = contract["contract_hash"]
     if agent["pop_public_key"]:
-        payload["cnf"] = {"jkt": pop_thumbprint(agent["pop_public_key"]), "pop_required": True}
+        try:
+            _jkt = pop_thumbprint(agent["pop_public_key"])
+        except Exception:
+            # Corrupt stored PoP key (bad restore/manual edit) was a
+            # bare 500 on every mint. Fail closed with the remedy.
+            log_audit_event(agent_id, "token_denied",
+                            "Stored proof-of-possession key is corrupted.",
+                            outcome="denied", scope=requested_scope,
+                            details={"reason": "pop_key_corrupt",
+                                     "authenticated": True})
+            raise HTTPException(
+                status_code=409,
+                detail="Agent proof-of-possession key is corrupted; "
+                       "ask an admin to re-register it.")
+        payload["cnf"] = {"jkt": _jkt, "pop_required": True}
 
     token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
     log_audit_event(
@@ -1044,6 +1272,7 @@ def generate_agent_token(
 
 
 class ContractCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     agent_id: str = Field(..., min_length=1, max_length=128)
     intent: str = Field(..., min_length=1, max_length=512)
     scopes: list[str] = Field(..., min_length=1, max_length=50)
@@ -1093,6 +1322,11 @@ def create_contract(contract: ContractCreate, admin_key: str = Depends(verify_ad
             raise HTTPException(status_code=400, detail="limits nested too deeply.")
         if isinstance(_obj, str) and _has_surrogate(_obj):
             raise HTTPException(status_code=400, detail="limits must not contain lone surrogates.")
+        if isinstance(_obj, float) and not math.isfinite(_obj):
+            # JSON NaN/1e999: contract was stored, then the response
+            # encoder 500'd -- created-but-reported-failed, and the
+            # stored limits are not valid JSON for any other consumer.
+            raise HTTPException(status_code=400, detail="limits must contain only finite numbers.")
         if isinstance(_obj, dict):
             for _k, _v in _obj.items():
                 if _has_surrogate(_k):
@@ -1101,7 +1335,7 @@ def create_contract(contract: ContractCreate, admin_key: str = Depends(verify_ad
         elif isinstance(_obj, list):
             _stack.extend((_v, _depth + 1) for _v in _obj)
     try:
-        limits_size = len(json.dumps(contract.limits))
+        limits_size = len(json.dumps(contract.limits, allow_nan=False))
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="limits must be JSON-serialisable.")
     if limits_size > 16384:
@@ -1137,7 +1371,7 @@ def create_contract(contract: ContractCreate, admin_key: str = Depends(verify_ad
                     or _has_surrogate(_url)
                     or any(ord(ch) <= 32 or ord(ch) == 127 for ch in _url)
                     or parsed.scheme not in ("http", "https")
-                    or not parsed.hostname or _port == -1
+                    or not parsed.hostname or _port in (-1, 0)
                     or parsed.username or parsed.password):
                 raise HTTPException(status_code=400,
                                     detail="http_status probe needs a valid http(s) URL (no credentials/controls, valid port).")
@@ -1161,13 +1395,17 @@ def create_contract(contract: ContractCreate, admin_key: str = Depends(verify_ad
         "agent_id": contract.agent_id, "intent": contract.intent,
         "scopes": sorted(contract.scopes), "limits": contract.limits,
         "max_actions": contract.max_actions, "expires_at": now + contract.ttl_seconds,
-    }, sort_keys=True)
+    }, sort_keys=True, allow_nan=False)
     contract_hash = hashlib.sha256(canonical.encode()).hexdigest()
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT agent_id FROM agents WHERE agent_id = ?", (contract.agent_id,))
-        if not cursor.fetchone():
+        cursor.execute("SELECT status FROM agents WHERE agent_id = ?", (contract.agent_id,))
+        _agent_row = cursor.fetchone()
+        if not _agent_row:
             raise HTTPException(status_code=404, detail="Agent not found.")
+        if _agent_row["status"] != "active":
+            raise HTTPException(status_code=409,
+                                detail="Agent is revoked; reactivate before issuing contracts.")
         cursor.execute(
             "INSERT INTO task_contracts (contract_id, agent_id, intent, scopes, limits, max_actions,"
             " actions_used, status, contract_hash, created_at, expires_at)"
@@ -1194,8 +1432,12 @@ def get_contract(contract_id: str, admin_key: str = Depends(verify_admin)):
     if not row:
         raise HTTPException(status_code=404, detail="Contract not found.")
     result = dict(row)
-    result["scopes"] = json.loads(result["scopes"])
-    result["limits"] = json.loads(result["limits"])
+    try:
+        result["scopes"] = json.loads(result["scopes"])
+        result["limits"] = json.loads(result["limits"])
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=409,
+                            detail="Contract data is corrupted.")
     return result
 
 
@@ -1292,6 +1534,9 @@ def _probe_http(url, headers=None, timeout=5):
     if parsed.username or parsed.password:
         raise ValueError("blocked: probe URL must not contain credentials")
     try:
+        # Port 0 is not "default": http://host:0/ silently probed :80.
+        if parsed.port == 0:
+            raise ValueError("blocked: invalid probe port")
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
     except ValueError:
         raise ValueError("blocked: invalid probe port")
@@ -1299,9 +1544,18 @@ def _probe_http(url, headers=None, timeout=5):
                                   for ch in url):
         raise ValueError("blocked: probe URL contains controls")
     deadline = time.monotonic() + timeout
-    ip = _resolve_probe_host(parsed.hostname, port)
-    if time.monotonic() > deadline:
+    # getaddrinfo has no timeout: a slow authoritative server held the
+    # done-claim worker far past the probe budget (2s DNS vs 0.3s cap
+    # reproduced). Resolve on a throwaway thread bounded by deadline;
+    # the thread may linger in the resolver, the worker does not.
+    _dns = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        ip = _dns.submit(_resolve_probe_host, parsed.hostname, port).result(
+            timeout=max(0.01, deadline - time.monotonic()))
+    except concurrent.futures.TimeoutError:
         raise TimeoutError("probe deadline exceeded during DNS")
+    finally:
+        _dns.shutdown(wait=False)
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
@@ -1310,8 +1564,8 @@ def _probe_http(url, headers=None, timeout=5):
         host_header = f"[{host_header}]"
     if parsed.port:
         host_header += f":{parsed.port}"
-    hdrs = {"Host": host_header, "Connection": "close",
-            "User-Agent": "scopr-referee", **(headers or {})}
+    hdrs = {**(headers or {}), "Host": host_header,
+            "Connection": "close", "User-Agent": "scopr-referee"}
     remaining = max(0.01, deadline - time.monotonic())
     if parsed.scheme == "https":
         conn = _PinnedHTTPSConnection(ip, port, parsed.hostname,
@@ -1369,9 +1623,17 @@ def _run_verification_check(check: dict) -> dict:
     kind = check.get("type")
     try:
         if kind == "file_exists":
+            # path=1 (int) is fd 1 to os.path.exists: always "exists".
+            if not isinstance(check.get("path"), str) or not check["path"]:
+                return {**check, "passed": False, "observed": "invalid check specification"}
             ok = os.path.exists(check["path"])
             return {**check, "passed": ok, "observed": "exists" if ok else "missing"}
         if kind == "file_contains":
+            if not isinstance(check.get("path"), str) or not check["path"] \
+                    or not isinstance(check.get("contains"), str) \
+                    or not check["contains"]:
+                # Empty needle matches every non-empty file.
+                return {**check, "passed": False, "observed": "invalid check specification"}
             # Round 7: only regular files. Opening a FIFO/device blocks
             # the done-claim worker until a writer appears (forever).
             try:
@@ -1399,6 +1661,10 @@ def _run_verification_check(check: dict) -> dict:
             return {**check, "passed": ok,
                     "observed": "contains expected text" if ok else "expected text not found"}
         if kind == "http_status":
+            if not isinstance(check.get("url"), str) \
+                    or isinstance(check.get("equals", 200), bool) \
+                    or not isinstance(check.get("equals", 200), int):
+                return {**check, "passed": False, "observed": "invalid check specification"}
             try:
                 status, _body = _probe_http(str(check["url"]), timeout=5)
             except PermissionError:
@@ -1410,6 +1676,16 @@ def _run_verification_check(check: dict) -> dict:
             return {**check, "passed": status == check.get("equals", 200),
                     "observed": f"HTTP {status}"}
         if kind == "github_pr":
+            # Re-validate at probe time: a corrupted/tampered spec with
+            # repo="../../..." would aim the GITHUB_TOKEN-bearing GET at
+            # other api.github.com paths.
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
+                                str(check.get("repo", ""))) \
+                    or any(seg in (".", "..")
+                           for seg in str(check.get("repo", "")).split("/")) \
+                    or isinstance(check.get("number"), bool) \
+                    or not isinstance(check.get("number"), int):
+                return {**check, "passed": False, "observed": "invalid check specification"}
             # Done = the PR actually merged, not the agent saying so.
             url = f"https://api.github.com/repos/{check['repo']}/pulls/{check['number']}"
             headers = {"Accept": "application/vnd.github+json",
@@ -1426,6 +1702,21 @@ def _run_verification_check(check: dict) -> dict:
         return {**check, "passed": False, "observed": f"unknown check type: {kind}"}
     except Exception as exc:  # probe failure = not verified, never a pass
         return {**check, "passed": False, "observed": f"probe error: {type(exc).__name__}"}
+
+
+# Load/recovery: each done-claim spawns up to 10 probe threads (plus
+# DNS/timer threads per HTTP probe) and holds its sync worker for the
+# probe duration. Unbounded, 8 concurrent done-claims measured 105
+# threads; a flood across contracts/agents exhausts threads and
+# queues the admin kill-switch behind probes. Bound concurrent
+# done-claims globally; excess gets a retryable 429 BEFORE any
+# verdict slot is reserved, so retrying is safe.
+try:
+    _MAX_CONCURRENT_DONE_CLAIMS = max(
+        1, min(32, int(os.getenv("SCOPR_MAX_CONCURRENT_DONE_CLAIMS", "4"))))
+except ValueError:
+    _MAX_CONCURRENT_DONE_CLAIMS = 4
+_DONE_CLAIM_SEMAPHORE = threading.BoundedSemaphore(_MAX_CONCURRENT_DONE_CLAIMS)
 
 
 @app.post("/contracts/{contract_id}/done-claim")
@@ -1464,7 +1755,8 @@ def done_claim(request: Request, contract_id: str, agent_id: str,
         contract = dict(row) if row else None
     if not contract or contract["agent_id"] != agent_id:
         raise HTTPException(status_code=404, detail="Contract not found for this agent.")
-    if contract["status"] != "active" or contract["expires_at"] <= time.time():
+    if contract["status"] != "active" or not _contract_numbers_ok(contract) \
+            or contract["expires_at"] <= time.time():
         raise HTTPException(status_code=409,
                             detail=f"Contract is {contract['status']} or expired; done-claim not accepted.")
     try:
@@ -1473,8 +1765,14 @@ def done_claim(request: Request, contract_id: str, agent_id: str,
             if isinstance(_limits, dict) else None
     except (ValueError, TypeError):
         checks_spec = None
-    if not isinstance(checks_spec, list):
+    if not isinstance(checks_spec, list) or len(checks_spec) > 20 \
+            or any(not isinstance(chk, dict)
+                   or len(json.dumps(chk, default=str)) > 8192
+                   for chk in checks_spec if isinstance(checks_spec, list)):
         # Corrupted contract row: fail closed, never 500 / never pass.
+        # Creation caps verification at 20 checks, but a corrupt row
+        # with 5,000 checks ran all of them and stored a 395KB
+        # verdict -- re-cap at probe time, not just creation time.
         log_audit_event(agent_id, "done_claim_rejected",
                         "Contract verification data is corrupted.",
                         outcome="denied",
@@ -1485,13 +1783,38 @@ def done_claim(request: Request, contract_id: str, agent_id: str,
     if not checks_spec:
         raise HTTPException(status_code=400,
                             detail="No verification checks registered on this contract; done cannot be verified.")
+    if not _DONE_CLAIM_SEMAPHORE.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many done-claims verifying concurrently; retry shortly.",
+            headers={"Retry-After": "2"})
+    try:
+        return _finish_done_claim(contract_id, agent_id, checks_spec)
+    finally:
+        _DONE_CLAIM_SEMAPHORE.release()
+
+
+def _finish_done_claim(contract_id, agent_id, checks_spec):
     # Round 6: reserve the verdict slot atomically BEFORE probes run.
     # Check-then-insert let 64 concurrent done-claims past the 50 cap
     # (probe spam); a PENDING reservation under BEGIN IMMEDIATE cannot
     # be raced, and a crash leaves it counting against the cap.
     verdict_id = str(uuid.uuid4())
+    reaped = 0
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        # Recovery: a crash/restart mid-probe left its PENDING
+        # reservation counting against the 50 cap forever -- 50
+        # interrupted done-claims permanently bricked the contract.
+        # Probes are bounded (~10s), so PENDING older than 300s is
+        # an interrupted reservation, not an in-flight verdict:
+        # reap it (audited below) instead of bricking the job.
+        reaped = conn.execute(
+            "DELETE FROM verdicts WHERE contract_id = ?"
+            " AND verdict = 'PENDING'"
+            " AND typeof(created_at) IN ('integer','real')"
+            " AND created_at < ?",
+            (contract_id, time.time() - 300)).rowcount
         verdict_count = conn.execute(
             "SELECT COUNT(*) FROM verdicts WHERE contract_id = ?",
             (contract_id,)).fetchone()[0]
@@ -1504,7 +1827,20 @@ def done_claim(request: Request, contract_id: str, agent_id: str,
             " VALUES (?, ?, ?, 'PENDING', '[]', ?)",
             (verdict_id, contract_id, agent_id, time.time()))
         conn.commit()
-    results = [_run_verification_check(c) for c in checks_spec]
+    if reaped:
+        log_audit_event(agent_id, "done_claim_recovered",
+                        f"Reaped {reaped} interrupted PENDING verdict "
+                        f"reservation(s) on contract {contract_id}.",
+                        details={"contract_id": contract_id,
+                                 "reaped_pending": reaped})
+    # Probes run concurrently (order preserved): 20 sequential 5s
+    # probes held a worker for ~100s per done-claim.
+    if len(checks_spec) == 1:
+        results = [_run_verification_check(checks_spec[0])]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(10, len(checks_spec))) as _pool:
+            results = list(_pool.map(_run_verification_check, checks_spec))
     passed = sum(1 for r in results if r["passed"])
     verdict = "VERIFIED" if passed == len(results) else ("FALSE" if passed == 0 else "PARTIAL")
     with get_db() as conn:
@@ -1512,12 +1848,28 @@ def done_claim(request: Request, contract_id: str, agent_id: str,
         cursor.execute(
             "UPDATE verdicts SET verdict = ?, checks = ? WHERE verdict_id = ?",
             (verdict, json.dumps(results), verdict_id))
+        if cursor.rowcount == 0:
+            # Reservation row vanished mid-probe (stale-PENDING reap
+            # after a forward clock step, manual cleanup): the
+            # verdict must still be recorded, not silently dropped
+            # while the contract completes.
+            cursor.execute(
+                "INSERT OR IGNORE INTO verdicts"
+                " (verdict_id, contract_id, agent_id, verdict, checks, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (verdict_id, contract_id, agent_id, verdict,
+                 json.dumps(results), time.time()))
         completed = False
         if verdict == "VERIFIED":
-            # Conditional: a revocation that landed while probes ran sticks.
+            # Conditional: a contract OR agent revocation that landed
+            # while probes ran sticks (agent revoked mid-probe still
+            # completed the contract before this fix).
             cursor.execute("UPDATE task_contracts SET status='completed'"
                            " WHERE contract_id = ? AND status = 'active'"
-                           " AND expires_at > ?",
+                           " AND expires_at > ?"
+                           " AND EXISTS (SELECT 1 FROM agents"
+                           "             WHERE agent_id = task_contracts.agent_id"
+                           "             AND status = 'active')",
                            (contract_id, time.time()))
             completed = cursor.rowcount > 0
         conn.commit()
@@ -1528,9 +1880,13 @@ def done_claim(request: Request, contract_id: str, agent_id: str,
                              "checks_passed": passed, "checks_total": len(results)})
     if verdict == "VERIFIED" and not completed:
         raise HTTPException(status_code=409,
-                            detail="Contract was revoked or expired while verification ran; completion not applied.")
+                            detail="Contract or agent was revoked, or contract expired, while verification ran; completion not applied.")
+    # Redact the exam: the full check spec (path/contains/url) stays in
+    # the stored verdict/receipt for admins, but echoing it to the agent
+    # handed them the exact text to fake on the next done-claim.
     return {"verdict": verdict, "verdict_id": verdict_id, "contract_id": contract_id,
-            "checks": results}
+            "checks": [{"type": r.get("type"), "passed": r["passed"],
+                        "observed": r["observed"]} for r in results]}
 
 
 @app.get("/contracts/{contract_id}/receipt")
@@ -1548,11 +1904,18 @@ def contract_receipt(contract_id: str, admin_key: str = Depends(verify_admin)):
         if not row:
             raise HTTPException(status_code=404, detail="Contract not found.")
         contract = dict(row)
-        contract["scopes"] = json.loads(contract["scopes"])
-        contract["limits"] = json.loads(contract["limits"])
-        cursor.execute("SELECT verdict_id, verdict, checks, created_at FROM verdicts"
-                       " WHERE contract_id = ? ORDER BY created_at", (contract_id,))
-        verdicts = [{**dict(r), "checks": json.loads(r["checks"])} for r in cursor.fetchall()]
+        if not _contract_numbers_ok(contract):
+            raise HTTPException(status_code=409,
+                                detail="Contract data is corrupted; receipt cannot be issued.")
+        try:
+            contract["scopes"] = json.loads(contract["scopes"])
+            contract["limits"] = json.loads(contract["limits"])
+            cursor.execute("SELECT verdict_id, verdict, checks, created_at FROM verdicts"
+                           " WHERE contract_id = ? ORDER BY created_at", (contract_id,))
+            verdicts = [{**dict(r), "checks": json.loads(r["checks"])} for r in cursor.fetchall()]
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=409,
+                                detail="Contract data is corrupted; receipt cannot be issued.")
         # Only this job's window: unrelated claims/events from other jobs
         # must not be signed into this contract's receipt.
         claims_total = cursor.execute(
@@ -1606,7 +1969,7 @@ def contract_receipt(contract_id: str, admin_key: str = Depends(verify_admin)):
         "actions_used": contract["actions_used"],
         "max_actions": contract["max_actions"],
     }
-    canonical = json.dumps(receipt, sort_keys=True, default=str)
+    canonical = json.dumps(receipt, sort_keys=True, default=str, allow_nan=False)
     # Derived subkey: receipt signing must not share the raw JWT secret
     # (key separation; a receipt oracle is not a token-signing oracle).
     receipt_key = hmac.new(JWT_SECRET.encode(), b"scopr-receipt-v2",
@@ -1646,7 +2009,8 @@ def verify_receipt(receipt: dict, admin_key: str = Depends(verify_admin)):
     if not signature or not isinstance(signature, str):
         return {"valid": False, "reason": "missing signature"}
     try:
-        canonical = json.dumps(receipt, sort_keys=True, default=str)
+        canonical = json.dumps(receipt, sort_keys=True, default=str,
+                               allow_nan=False)
         expected = hmac.new(key, canonical.encode(), hashlib.sha256).hexdigest()
     except (ValueError, RecursionError, UnicodeEncodeError):
         return {"valid": False, "reason": "malformed receipt"}
@@ -1655,6 +2019,7 @@ def verify_receipt(receipt: dict, admin_key: str = Depends(verify_admin)):
 
 
 class ClaimCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     agent_id: str = Field(..., min_length=1, max_length=128)
     resource: str = Field(..., min_length=1, max_length=512)
     intent: str = Field(..., min_length=1, max_length=512)
@@ -1706,7 +2071,14 @@ _WRITE_INTENT_WORDS = ("delete", "edit", "write", "fix", "implement",
                        "hijack", "escalate", "bypass", "terminate",
                        "shutdown", "reboot", "encrypt", "ransom", "lock",
                        "unlock", "chmod", "chown", "backdoor", "implant",
-                       "drain", "siphon", "harvest", "scrape", "dump")
+                       "drain", "siphon", "harvest", "scrape", "dump",
+                       # Marathon-2: abbreviations, irregular past
+                       # tense and destructive synonyms.
+                       "rm", "del", "unlink", "clobber", "zap", "torch",
+                       "gut", "scrub", "halt", "restart", "redeploy",
+                       "upgrade", "downgrade", "deactivate", "suspend",
+                       "quarantine", "decommission", "wrote", "written",
+                       "rotate", "revoking")
 
 
 def _intent_words(intent: str) -> set:
@@ -1716,12 +2088,11 @@ def _intent_words(intent: str) -> set:
     # agent could plausibly use to describe the same job, then strip
     # accents/confusables before tokenising.
     cleaned = intent
-    for _ in range(3):
-        decoded = urllib.parse.unquote(cleaned)
+    for _ in range(10):  # quadruple-encoded verbs hid at 3 layers
+        decoded = _html.unescape(urllib.parse.unquote(cleaned))
         if decoded == cleaned:
             break
         cleaned = decoded
-    cleaned = _html.unescape(cleaned)
     cleaned = re.sub(r"\\u([0-9a-fA-F]{4})",
                      lambda m: chr(int(m.group(1), 16)), cleaned)
     cleaned = unicodedata.normalize("NFKC", cleaned)
@@ -1742,12 +2113,45 @@ def _intent_words(intent: str) -> set:
     return words
 
 
+_WRITE_STEMS = frozenset(
+    stem for verb in _WRITE_INTENT_WORDS
+    for stem in (verb, verb[:-1] if verb.endswith("e") else verb))
+_PREFIXES = ("re", "un", "pre", "mass", "bulk", "auto", "force",
+             "hard", "over", "mis", "multi", "super")
+
+
+def _word_is_write(word: str) -> bool:
+    """Verb-form matching: gerunds/nouns that drop the final 'e'
+    (deleting, removal, migration, creation) hid write jobs inside
+    read claims -- plain startswith(verb) missed every one."""
+    if word in _WRITE_INTENT_WORDS:
+        return True
+    stem = word
+    for suffix in ("ing", "edly", "edness", "ation", "ition", "tion",
+                   "sion", "ment", "ance", "ence", "ers", "er", "ed",
+                   "es", "al", "s"):
+        if stem.endswith(suffix) and len(stem) - len(suffix) >= 3:
+            stem = stem[:-len(suffix)]
+            break
+    if stem in _WRITE_STEMS or word in _WRITE_STEMS:
+        return True
+    # Prefix on the stem, not just the verb: deletion/removal/
+    # migration/creation all start with the e-less stem.
+    if any(word.startswith(stem) for stem in _WRITE_STEMS
+           if len(stem) >= 4):
+        return True
+    # Prefixed compounds: redeploy, massdelete, autodelete, preinstall.
+    return any(word.startswith(prefix + verb)
+               for prefix in _PREFIXES for verb in _WRITE_INTENT_WORDS
+               if len(verb) >= 4)
+
+
 def _has_write_intent(intent: str) -> bool:
     # Benign words that merely start with a write verb.
     words = _intent_words(intent) - {
-        "copyright", "copyrighted", "sender", "senders", "clearance"}
-    return any(w in words or any(x.startswith(w) for x in words)
-               for w in _WRITE_INTENT_WORDS)
+        "copyright", "copyrighted", "sender", "senders", "clearance",
+        "information", "emergency", "nuclear", "skill", "skills"}
+    return any(_word_is_write(w) for w in words)
 
 
 def _infer_mode(intent: str) -> str:
@@ -1773,6 +2177,11 @@ _CONFUSABLES = str.maketrans({
     "\u2215": "/", "\u2044": "/", "\u29f8": "/", "\u29f5": "\\",
     "\u29f6": "/", "\uff3c": "\\", "\u29f7": "\\", "\u2571": "/",
     "\u29f4": "/", "\u29f3": "/", "\u29f2": "/", "\uff0f": "/",
+    # Marathon-2: colon/slash/dot lookalikes minted parallel claims
+    # (repo\ua789o/r/file.py beside repo:o/r/file.py).
+    "\u2236": ":", "\ua789": ":", "\u02f8": ":", "\u02d0": ":",
+    "\u0589": ":", "\u2216": "\\", "\u29f9": "\\",
+    "\u3002": ".", "\u00b7": ".",
 })
 
 
@@ -1818,7 +2227,11 @@ def _normalize_resource(resource: str) -> str:
         seg = seg.rstrip(". ")
         if seg in ("", "."):
             continue
-        parts.append(seg.casefold())
+        # casefold can introduce combining marks (\u0130 -> i + U+0307)
+        # that mint a parallel claim beside the plain spelling.
+        parts.append("".join(
+            ch for ch in seg.casefold()
+            if unicodedata.category(ch) != "Mn"))
     normalized = "/".join(parts)
     return f"{prefix}:{normalized}" if prefix else normalized
 
@@ -1911,8 +2324,14 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
             "verdict": "claim_too_broad",
             "message": "Repo-root claims need mode=exclusive. "
                        "Claim the files you will touch instead."})
+    check_rate_limit(request, "claims", claim.agent_id, include_ip=False)
     now = time.time()
     with get_db() as conn:
+        # BEGIN IMMEDIATE serialises against revoke: without it, a
+        # revocation committing between the status check and the
+        # INSERT left active claims held by a revoked agent (race
+        # reproduced: 4/10 claims survived revocation).
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute(
             "SELECT status, client_secret_hash, owner_id FROM agents WHERE agent_id = ?", (claim.agent_id,))
@@ -1923,9 +2342,24 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
             raise HTTPException(status_code=403, detail="Invalid agent credentials.")
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
-        check_rate_limit(request, "claims", claim.agent_id, include_ip=False)
         cursor.execute(
-            "UPDATE resource_claims SET status='expired' WHERE status='active' AND expires_at <= ?", (now,))
+            # typeof guard: a corrupt TEXT expiry ('never') compares
+            # > any REAL in SQLite and blocked its resource forever.
+            # Corrupt-expiry claims are expired here (recovery), not
+            # honoured -- they cannot be trusted to ever lapse.
+            "UPDATE resource_claims SET status='expired'"
+            " WHERE status='active' AND (typeof(expires_at)"
+            " NOT IN ('integer','real') OR expires_at <= ?"
+            # No legit claim outlives creation+7d (heartbeat cap);
+            # a far-future numeric expiry is corrupt, not a squat.
+            " OR expires_at > ? + 8 * 86400)", (now, now))
+        # Bound table growth from claim churn: terminal claims older
+        # than 90 days (past any 30-day contract receipt window) are
+        # purged a bounded batch at a time.
+        cursor.execute(
+            "DELETE FROM resource_claims WHERE rowid IN"
+            " (SELECT rowid FROM resource_claims WHERE status != 'active'"
+            "  AND expires_at < ? LIMIT 1000)", (now - 90 * 86400,))
         # Marathon 2027: the old `? LIKE c.resource || '/%'` candidate
         # query scanned every active claim on every claim creation.
         # Overlapping claims are exactly ancestors (enumerable), the
@@ -1965,7 +2399,11 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
                 "resource": claim.resource,
                 "message": "You already have this exact job running. "
                            "Reuse that session instead of starting a duplicate.",
-                "conflicts": duplicates,
+                # Capped: an exclusive claim against thousands of
+                # readers returned every conflict (30KB+ at 300).
+                "conflicts": duplicates[:100],
+                "conflicts_total": len(duplicates),
+                "conflicts_truncated": len(duplicates) > 100,
             })
         warnings = [c for c in conflicts if c["holder_owner"] == agent["owner_id"]]
         conflicts = [c for c in conflicts if c["holder_owner"] != agent["owner_id"]]
@@ -1988,7 +2426,9 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
                 "conflicts": [{"agent_id": c["agent_id"],
                                "resource": c["resource"], "mode": c["mode"],
                                "expires_at": c["expires_at"]}
-                              for c in conflicts],
+                              for c in conflicts[:100]],
+                "conflicts_total": len(conflicts),
+                "conflicts_truncated": len(conflicts) > 100,
             })
         active_count = cursor.execute(
             "SELECT COUNT(*) FROM resource_claims WHERE agent_id = ?"
@@ -2022,7 +2462,9 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
                                  "verdict": "proceed_with_warning"})
         # Same owner's parallel job on the same file: proceed, but say so.
         result["verdict"] = "proceed_with_warning"
-        result["warnings"] = warnings
+        result["warnings"] = warnings[:100]
+        result["warnings_total"] = len(warnings)
+        result["warnings_truncated"] = len(warnings) > 100
     return result
 
 
@@ -2057,6 +2499,8 @@ def claim_heartbeat(request: Request, claim_id: str, agent_id: str, ttl_seconds:
         cursor.execute(
             "UPDATE resource_claims SET expires_at = MIN(?, created_at + 604800)"
             " WHERE claim_id = ? AND agent_id = ? AND status = 'active'"
+            " AND typeof(expires_at) IN ('integer','real')"
+            " AND typeof(created_at) IN ('integer','real')"
             " AND expires_at > ? AND created_at + 604800 > ?",
             (now + ttl_seconds, claim_id, agent_id, now, now))
         renewed = cursor.rowcount > 0
@@ -2114,10 +2558,28 @@ def list_claims(resource: str, admin_key: str = Depends(verify_admin)):
     with get_db() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "UPDATE resource_claims SET status='expired' WHERE status='active' AND expires_at <= ?", (now,))
+            # typeof guard: a corrupt TEXT expiry ('never') compares
+            # > any REAL in SQLite and blocked its resource forever.
+            # Corrupt-expiry claims are expired here (recovery), not
+            # honoured -- they cannot be trusted to ever lapse.
+            "UPDATE resource_claims SET status='expired'"
+            " WHERE status='active' AND (typeof(expires_at)"
+            " NOT IN ('integer','real') OR expires_at <= ?"
+            # No legit claim outlives creation+7d (heartbeat cap);
+            # a far-future numeric expiry is corrupt, not a squat.
+            " OR expires_at > ? + 8 * 86400)", (now, now))
+        # Overlapping claims (ancestors + descendants), not just exact:
+        # an admin checking repo:o/r/dir saw [] while repo:o/r/dir/file.py
+        # was actively claimed -- a referee blind spot.
+        _parts = resource.split("/")
+        _ancestors = ["/".join(_parts[:i]) for i in range(1, len(_parts) + 1)]
+        _marks = ",".join("?" * len(_ancestors))
         cursor.execute(
             "SELECT claim_id, agent_id, resource, intent, mode, expires_at FROM resource_claims"
-            " WHERE resource = ? AND status = 'active' ORDER BY created_at LIMIT 1001", (resource,))
+            f" WHERE status = 'active' AND (resource IN ({_marks})"
+            " OR (resource >= ? AND resource < ?))"
+            " ORDER BY created_at LIMIT 1001",
+            (*_ancestors, resource + "/", resource + "0"))
         claims = [dict(r) for r in cursor.fetchall()]
         conn.commit()
     return {"resource": resource, "active_claims": claims[:1000],
@@ -2209,7 +2671,11 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
         # METHOD\nPATH\nJTI\nTIMESTAMP\nNONCE from the private key.
         if agent["pop_public_key"]:
             cnf = payload.get("cnf") or {}
-            if cnf.get("jkt") != pop_thumbprint(agent["pop_public_key"]):
+            try:
+                _expected_jkt = pop_thumbprint(agent["pop_public_key"])
+            except Exception:
+                _expected_jkt = None  # corrupt stored key: fail closed
+            if _expected_jkt is None or cnf.get("jkt") != _expected_jkt:
                 log_audit_event(agent_id, "token_rejected", "Token not bound to agent PoP key.",
                                 outcome="denied", scope=payload.get("scope"),
                                 details={"reason": "pop_binding_mismatch", "authenticated": False, "jti": payload.get("jti")})
@@ -2287,6 +2753,7 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
                 if (not contract or contract["status"] != "active"
                         or contract["agent_id"] != agent_id
                         or payload.get("scope") not in _cscopes
+                        or not _contract_numbers_ok(contract)
                         or contract["expires_at"] <= time.time()
                         or contract["contract_hash"] != payload.get("contract_hash")):
                     log_audit_event(agent_id, "token_rejected", "Task contract inactive or mismatched.",
@@ -2319,6 +2786,18 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
                     raise HTTPException(status_code=401, detail="Scopr Guard: Task contract budget exhausted.")
                 conn.commit()
 
+        # Final recheck narrows the revoke-during-verify window: a
+        # revocation landing during PoP/budget work now still stops
+        # this action instead of the next one.
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT status, token_version FROM agents WHERE agent_id = ?",
+                (agent_id,)).fetchone()
+        if not row or row["status"] != "active" \
+                or row["token_version"] != token_version:
+            record_auth_failure(request, agent_id)
+            raise HTTPException(status_code=401,
+                                detail="Scopr Guard: Agent access revoked.")
         return payload
     except HTTPException:
         raise
