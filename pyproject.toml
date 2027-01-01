@@ -5,9 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "scopr"
 version = "0.3.14"
-description = "Scoped OAuth and runtime permission guard for AI agents"
+description = "Authority & claims layer of the Agent Referee: scoped authorization, resource claims, and done-verification for AI agents"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
+license = { text = "Business Source License 1.1" }
+authors = [{ name = "Aleksandar Markovski" }]
+keywords = ["ai-agents", "authorization", "claims", "agent-security", "referee"]
 dependencies = [
     "fastapi>=0.100.0,<1.0.0",
     "uvicorn>=0.23.0,<1.0.0",
@@ -22,3 +25,20 @@ dev = [
     "pytest>=8.0.0,<10.0.0",
     "httpx>=0.25.0,<1.0.0",
 ]
+
+[project.scripts]
+scopr = "scopr.cli:main"
+
+[project.urls]
+Homepage = "https://markovskisystems.github.io/"
+Repository = "https://github.com/markovskisystems/scopr"
+
+# Explicit package list: flat-layout auto-discovery would also try to
+# claim tests/, examples/ and the top-level demo modules.
+[tool.setuptools.packages.find]
+include = ["scopr*"]
+
+# schema.sql is reference-only at runtime (init_db() creates tables
+# inline), but ship it so installed copies match the repo.
+[tool.setuptools.package-data]
+"scopr.server" = ["*.sql"]

@@ -274,7 +274,10 @@ POP_MAX_SKEW_SECONDS = 60
 _DUMMY_SECRET_HASH = hash_agent_secret("scopr-dummy-secret-for-timing-parity")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_FILE = os.path.join(BASE_DIR, "scopr.db")
+# SCOPR_DB_PATH lets pip-installed deployments (and tests/quickstart)
+# keep the database out of site-packages; default is the historical
+# package-local file for clone/Docker use.
+DB_FILE = os.getenv("SCOPR_DB_PATH") or os.path.join(BASE_DIR, "scopr.db")
 
 
 def get_db():
@@ -294,6 +297,9 @@ def _ensure_column(conn, table: str, column: str, definition: str):
 
 
 def init_db():
+    parent = os.path.dirname(os.path.abspath(DB_FILE))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     # DB holds secret hashes + audit trail: owner-only permissions.
     try:
         os.chmod(DB_FILE, 0o600)

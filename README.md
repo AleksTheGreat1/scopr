@@ -57,10 +57,28 @@ When you give an AI agent access to your system tools — GitHub, a database, a 
 
 ## Quickstart
 
-### 1. Clone and Install
+**Five-minute tour (no keys, no config):** install Scopr + Witnesr from
+GitHub and run the self-contained referee demo — two agents, a granted
+claim, a 409 `stop_and_ask` turf-war stop, a probe-verified done-claim,
+and a Witnesr evidence pack verified with the public key only:
 
 ```bash
-git clone https://github.com/AleksTheGreat1/scopr.git
+pip install git+https://github.com/markovskisystems/scopr.git \
+            git+https://github.com/markovskisystems/witnesr.git
+scopr quickstart
+```
+
+See [QUICKSTART.md](QUICKSTART.md). Not on PyPI yet — that needs a PyPI
+account and a release step, planned as a future step; install from
+GitHub for now. Tripwr (detection layer, optional):
+`pip install git+https://github.com/markovskisystems/tripwr.git`.
+
+### 1. Install
+
+```bash
+pip install git+https://github.com/markovskisystems/scopr.git
+# or, for development:
+git clone https://github.com/markovskisystems/scopr.git
 cd scopr
 pip install -e .
 ```
@@ -79,7 +97,8 @@ export SCOPR_ADMIN_KEY="your_admin_endpoint_password_here"
 The SQLite database and its tables are created automatically on startup — no manual database setup is needed.
 
 ```bash
-uvicorn scopr.server.main:app --reload
+scopr --host 127.0.0.1 --port 8000 --db ./scopr.db
+# equivalent: uvicorn scopr.server.main:app --port 8000
 ```
 
 Interactive API docs will be available at:

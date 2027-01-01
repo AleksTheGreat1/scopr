@@ -1,0 +1,3 @@
+include README.md LICENSE NOTICE.md QUICKSTART.md
+recursive-include scopr *.sql
+recursive-include examples *.py
