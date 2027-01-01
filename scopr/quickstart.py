@@ -17,7 +17,9 @@ database and throwaway keys, then walks the whole loop:
   3. agent B claims the same file     -> 409 stop_and_ask (no turf war)
   4. admin issues A a task contract whose done-check probes a real file
   5. A does the work and claims done  -> referee verifies -> VERIFIED
-  6. the verdict + signed receipt are sealed in a Witnesr ledger
+  6. the conflict stop, verdict, and signed receipt were auto-sealed
+     in a Witnesr ledger by the server itself (SCOPR_WITNESR_DB +
+     SCOPR_WITNESR_PRIVATE_KEY) -- no manual append step
   7. an evidence pack is exported and verified with the public key only
 
 Everything lives in a temp directory that is printed at the end; the
@@ -52,7 +54,8 @@ _DROP_ENV_PREFIXES = ("SCOPR_", "WITNESR_")
 _DROP_ENV_NAMES = frozenset({"GITHUB_TOKEN", "GH_TOKEN"})
 
 
-def _child_env(workdir, admin_key, environ=None):
+def _child_env(workdir, admin_key, environ=None,
+               witnesr_db=None, witnesr_private_key=None):
     """Sanitized environment for the quickstart server subprocess."""
     env = {k: v for k, v in (os.environ if environ is None
                              else environ).items()
@@ -63,6 +66,11 @@ def _child_env(workdir, admin_key, environ=None):
         SCOPR_ADMIN_KEY=admin_key,
         SCOPR_DB_PATH=os.path.join(workdir, "scopr.db"),
         SCOPR_AUDIT_STDOUT="false")
+    if witnesr_db and witnesr_private_key:
+        # Auto-sealing on: the server seals the conflict stop,
+        # verdict, and receipt itself; quickstart only reads back.
+        env.update(SCOPR_WITNESR_DB=witnesr_db,
+                   SCOPR_WITNESR_PRIVATE_KEY=witnesr_private_key)
     return env
 
 
@@ -189,7 +197,10 @@ def run_quickstart(argv=None):
     started = time.time()
     workdir = tempfile.mkdtemp(prefix="referee-quickstart-")
     admin_key = secrets.token_urlsafe(32)
-    env = _child_env(workdir, admin_key)
+    private_key, public_key = generate_keypair()
+    witnesr_db = os.path.join(workdir, "witnesr.db")
+    env = _child_env(workdir, admin_key, witnesr_db=witnesr_db,
+                     witnesr_private_key=private_key)
     log_path = os.path.join(workdir, "scopr-server.log")
     print("Agent Referee quickstart — Scopr authorizes, Witnesr proves.")
     print(f"Temp workspace: {workdir}")
@@ -256,36 +267,34 @@ def run_quickstart(argv=None):
                   f"({'passed' if check['passed'] else 'FAILED'})")
         print(f"  verdict: {verdict['verdict']} "
               "(referee checked reality, not the agent's word)")
+        seal = verdict.get("witnesr_seal") or {}
+        assert seal.get("status") == "sealed", verdict
+        print(f"  verdict auto-sealed in Witnesr (seq {seal.get('seq')}) "
+              "-- the server sealed it, no manual append")
 
-        receipt = requests.get(
+        receipt_response = requests.get(
             f"{base_url}/contracts/{contract_id}/receipt",
-            headers={"X-Admin-Key": admin_key}, timeout=5).json()
-        print(f"  signed receipt issued "
+            headers={"X-Admin-Key": admin_key}, timeout=5)
+        receipt = receipt_response.json()
+        assert receipt_response.headers.get("X-Witnesr-Seal") == "sealed", \
+            receipt_response.headers
+        print(f"  signed receipt issued and auto-sealed "
               f"(final_status={receipt['final_status']}, "
               f"signature={receipt['signature'][:16]}…)")
 
-        _step(6, "Seal the conflict, verdict and receipt in Witnesr")
-        private_key, public_key = generate_keypair()
-        ledger = Ledger(os.path.join(workdir, "witnesr.db"),
-                        private_key=private_key)
-        ledger.append("claim_conflict",
-                      {"resource": resource, "verdict": "stop_and_ask",
-                       "holder": "agent_a", "challenger": "agent_b"},
-                      contract_id)
-        ledger.append("verdict", verdict, contract_id)
-        _entry, by_reference = seal_receipt(ledger, receipt,
-                                            contract_id)
-        if by_reference:
-            print("  receipt sealed by digest reference "
-                  "(too large / rejected verbatim; keep the "
-                  "original receipt with the pack)")
+        _step(6, "Read back what the server auto-sealed in Witnesr")
+        ledger = Ledger(witnesr_db, private_key=private_key)
         ok, problems = ledger.verify()
         assert ok, problems
-        print(f"  3 entries hash-chained + Ed25519-signed; chain VALID")
+        pack = ledger.export_pack()
+        kinds = [entry["kind"] for entry in pack["entries"]]
+        assert kinds == ["claim_conflict", "verdict", "receipt"], kinds
+        print("  3 entries auto-sealed by the server "
+              "(claim_conflict, verdict, receipt), "
+              "hash-chained + Ed25519-signed; chain VALID")
         print(f"  issuer public key (pin/share this): {public_key}")
 
         _step(7, "Export an evidence pack; verify with public key only")
-        pack = ledger.export_pack(contract_id)
         pack_path = os.path.join(workdir, "evidence-pack.json")
         with open(pack_path, "w") as fh:
             json.dump(pack, fh, indent=2)

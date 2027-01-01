@@ -453,6 +453,32 @@ class ScoprClient:
                 f"Failed to fetch agent status: {self._detail(response)}")
         return response.json()
 
+    def witnesr_seal_status(self, admin_key: str) -> dict:
+        """Admin: Witnesr auto-sealing state (configured?, pending /
+        sealed / failed counts, public key to pin). Sealing is off
+        unless the server runs with SCOPR_WITNESR_DB + a signing key;
+        done-claim responses also carry a witnesr_seal field."""
+        response = self.session.get(
+            f"{self.base_url}/admin/witnesr-seal/status",
+            headers={"X-Admin-Key": admin_key}, timeout=self.timeout,
+            allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Failed to fetch Witnesr seal status: {self._detail(response)}")
+        return response.json()
+
+    def flush_witnesr_seals(self, admin_key: str) -> dict:
+        """Admin: retry pending/failed Witnesr seals now (the server
+        also retries in the background with backoff)."""
+        response = self.session.post(
+            f"{self.base_url}/admin/witnesr-seal/flush",
+            headers={"X-Admin-Key": admin_key}, timeout=self.timeout,
+            allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Failed to flush Witnesr seals: {self._detail(response)}")
+        return response.json()
+
     def provision_agent(self, admin_key: str, agent_id: str, owner_id: str, scopes=None, pop_public_key: Optional[str] = None) -> dict:
         """Provision an agent. The response contains its client_secret, shown once."""
         response = self.session.post(

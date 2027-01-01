@@ -239,6 +239,30 @@ stdout line carries an HMAC-SHA256 `sig` over the canonical record. Tripwr
 with the same key quarantines forged/unsigned lines so a poisoned log cannot
 trigger auto-revocation. Unset keeps the unsigned stream (backward compatible).
 
+**Witnesr auto-sealing (optional):** set `SCOPR_WITNESR_DB` plus
+`SCOPR_WITNESR_PRIVATE_KEY` (Ed25519, from `witnesr keygen`; the
+`WITNESR_PRIVATE_KEY` name is also accepted) — or `SCOPR_WITNESR_KEY`
+(HMAC, ≥32 chars, must differ from the JWT/admin keys) — and every
+done-claim verdict, issued receipt, and claim conflict stop
+(`stop_and_ask` / `duplicate_session`) seals itself into a
+[Witnesr](https://github.com/markovskisystems/witnesr) hash-chained
+ledger. No manual append step: the three products behave as one loop.
+Off by default (no `SCOPR_WITNESR_DB` = no Witnesr import, no
+behaviour change); configured-but-broken (package missing, bad key,
+unopenable ledger) refuses startup rather than silently losing
+evidence. Runtime ledger failures never break the verdict path: seals
+queue durably in Scopr's database, retry in the background with
+backoff (`SCOPR_WITNESR_RETRY_SECONDS`, default 30), and report honest
+status — `witnesr_seal` field on done-claim/conflict responses,
+`X-Witnesr-Seal` header on receipts, coarse state on `/health`, detail
+at `GET /admin/witnesr-seal/status`, manual retry at
+`POST /admin/witnesr-seal/flush`. Idempotency keys (verdict ID, receipt
+content digest, conflict event ID) mean retries/restarts never
+double-seal; oversize payloads seal by digest reference. Conflict
+entries carry no `contract_id` (claims are not contract-linked), so
+per-contract evidence packs contain verdicts + receipts, full packs
+also contain conflict stops.
+
 **Rate limiting (Suite v4):** per-agent + per-IP fixed-window limits on mint,
 claims, agent and verify endpoints (429 + `Retry-After`, one `rate_limited`
 audit event per window), with a much stricter bucket for authentication

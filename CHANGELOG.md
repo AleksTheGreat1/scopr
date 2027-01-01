@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — Witnesr auto-sealing, 2027-01-02
+
+Local, awaiting approval, not published. Optional
+SCOPR_WITNESR_DB + SCOPR_WITNESR_PRIVATE_KEY (Ed25519) /
+SCOPR_WITNESR_KEY (HMAC >=32, key-separated): every verdict, issued
+receipt, and claim conflict stop auto-seals into Witnesr via a
+durable queue in Scopr's DB (idempotency keys, background retry with
+backoff, digest-reference fallback for oversize/rejected payloads).
+Off by default with no Witnesr import; configured-but-broken refuses
+startup; runtime ledger failure queues and reports pending/failed
+(witnesr_seal response field, X-Witnesr-Seal receipt header, /health,
+GET /admin/witnesr-seal/status, POST /admin/witnesr-seal/flush)
+without ever breaking the verdict path. Quickstart now demonstrates
+auto-sealing instead of manual appends. SDK seal status/flush helpers.
+
 ## Suite v4.4 — 2027-01-01
 
 1-hour adversarial marathon: gerund intent, claim/revoke race,

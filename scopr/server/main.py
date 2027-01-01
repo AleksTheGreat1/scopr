@@ -779,6 +779,52 @@ def log_audit_event(
     return record
 
 
+# --- Witnesr auto-sealing (optional; off unless configured) ---
+# SCOPR_WITNESR_DB + SCOPR_WITNESR_PRIVATE_KEY (Ed25519, preferred) or
+# SCOPR_WITNESR_KEY (HMAC >=32) seals every verdict, issued receipt,
+# and claim conflict stop into a Witnesr ledger automatically, via a
+# durable queue in this database (see witnesr_seal.py). Unset = off,
+# no Witnesr import, no behaviour change. Configured but broken
+# (package missing, bad key, unopenable ledger) refuses startup:
+# serving without the evidence the operator asked for would silently
+# lose it. Runtime ledger failures after startup never break the
+# verdict path -- seals queue, retry with backoff, and report honest
+# sealed/pending/failed status.
+from scopr.server.witnesr_seal import (  # noqa: E402
+    SealConfigError, WitnesrSealer, queue_counts as _seal_queue_counts)
+
+
+def _seal_audit_event(event, details):
+    log_audit_event("scopr", event,
+                    f"Witnesr auto-seal: {event.replace('_', ' ')}.",
+                    outcome="denied" if event.endswith("failed") else "success",
+                    details=details)
+
+
+try:
+    WITNESR_SEALER = WitnesrSealer.from_env(
+        queue_db_path=DB_FILE, on_event=_seal_audit_event,
+        forbidden_hmac_keys=(JWT_SECRET, ADMIN_KEY))
+except SealConfigError as exc:
+    raise RuntimeError(f"FATAL: {exc}")
+if WITNESR_SEALER is not None:
+    WITNESR_SEALER.start()
+
+
+def _auto_seal(kind, payload, contract_id=None, idempotency_key=None):
+    """Seal one referee event if configured; honest status, and
+    never an exception into the verdict/claim/receipt path."""
+    if WITNESR_SEALER is None:
+        return {"status": "off", "seq": None}
+    try:
+        result = WITNESR_SEALER.seal(
+            kind, payload, contract_id=contract_id,
+            idempotency_key=idempotency_key)
+        return {"status": result["status"], "seq": result.get("seq")}
+    except Exception:
+        return {"status": "failed", "seq": None}
+
+
 def _has_surrogate(value) -> bool:
     return isinstance(value, str) and any(
         0xD800 <= ord(ch) <= 0xDFFF for ch in value)
@@ -900,7 +946,11 @@ async def health():
                 "status": "degraded", "service": "scopr",
                 "version": VERSION, "db": "unreadable"})
     return {"status": "ok", "service": "scopr", "version": VERSION,
-            "db": "ok"}
+            "db": "ok",
+            # Coarse auto-seal state (off/ok/pending/failed); detail
+            # is admin-only at /admin/witnesr-seal/status.
+            "witnesr_seal": (WITNESR_SEALER.health_status()
+                             if WITNESR_SEALER is not None else "off")}
 
 
 @app.get("/agents/{agent_id}")
@@ -1878,6 +1928,18 @@ def _finish_done_claim(contract_id, agent_id, checks_spec):
                     outcome="allowed" if verdict == "VERIFIED" else "denied",
                     details={"contract_id": contract_id, "verdict": verdict,
                              "checks_passed": passed, "checks_total": len(results)})
+    # Auto-seal the verdict (full check results, as stored/receipted)
+    # before any completion-conflict raise: the verdict was issued
+    # and recorded either way. Sealing failure queues + retries and
+    # never changes the verdict outcome.
+    seal_status = _auto_seal(
+        "verdict",
+        {"source": "scopr", "verdict_id": verdict_id,
+         "contract_id": contract_id, "agent_id": agent_id,
+         "verdict": verdict, "checks_passed": passed,
+         "checks_total": len(results), "checks": results},
+        contract_id=contract_id,
+        idempotency_key=f"scopr:verdict:{verdict_id}")
     if verdict == "VERIFIED" and not completed:
         raise HTTPException(status_code=409,
                             detail="Contract or agent was revoked, or contract expired, while verification ran; completion not applied.")
@@ -1885,6 +1947,7 @@ def _finish_done_claim(contract_id, agent_id, checks_spec):
     # the stored verdict/receipt for admins, but echoing it to the agent
     # handed them the exact text to fake on the next done-claim.
     return {"verdict": verdict, "verdict_id": verdict_id, "contract_id": contract_id,
+            "witnesr_seal": seal_status,
             "checks": [{"type": r.get("type"), "passed": r["passed"],
                         "observed": r["observed"]} for r in results]}
 
@@ -1977,7 +2040,22 @@ def contract_receipt(contract_id: str, admin_key: str = Depends(verify_admin)):
     receipt["signature"] = hmac.new(
         receipt_key, canonical.encode(), hashlib.sha256).hexdigest()
     receipt["signature_scheme"] = "HMAC-SHA256 v2 derived-key over canonical JSON (signature field excluded)"
-    return receipt
+    # Auto-seal the issued receipt. The idempotency key digests the
+    # receipt content (issued_at/signature excluded), so re-issuing
+    # an unchanged receipt does not double-seal, while any state
+    # change seals a fresh entry. Seal status rides in a header --
+    # a field inside the receipt would break its own signature.
+    _content = {k: v for k, v in receipt.items()
+                if k not in ("issued_at", "signature", "signature_scheme")}
+    _digest = hashlib.sha256(json.dumps(
+        _content, sort_keys=True, default=str,
+        allow_nan=False).encode()).hexdigest()
+    seal_status = _auto_seal(
+        "receipt", receipt, contract_id=contract_id,
+        idempotency_key=f"scopr:receipt:{contract_id}:{_digest[:32]}")
+    return JSONResponse(
+        content=receipt,
+        headers={"X-Witnesr-Seal": seal_status["status"]})
 
 
 @app.post("/receipts/verify")
@@ -2016,6 +2094,32 @@ def verify_receipt(receipt: dict, admin_key: str = Depends(verify_admin)):
         return {"valid": False, "reason": "malformed receipt"}
     return {"valid": hmac.compare_digest(signature.encode("utf-8", "replace"),
                                          expected.encode())}
+
+
+@app.get("/admin/witnesr-seal/status")
+def witnesr_seal_status(admin_key: str = Depends(verify_admin)):
+    """Auto-sealing state (admin only): configured?, queue counts,
+    signing mode, public key to pin, last error. When sealing is
+    off, any queue rows left from a previous configuration are
+    still reported -- pending evidence must not hide."""
+    if WITNESR_SEALER is None:
+        counts = _seal_queue_counts(DB_FILE)
+        return {"configured": False, "status": "off", **counts}
+    return WITNESR_SEALER.status()
+
+
+@app.post("/admin/witnesr-seal/flush")
+def witnesr_seal_flush(admin_key: str = Depends(verify_admin)):
+    """Retry pending (and failed) seals now (admin only) -- e.g.
+    after restoring the Witnesr ledger. The background thread also
+    retries on SCOPR_WITNESR_RETRY_SECONDS."""
+    if WITNESR_SEALER is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Witnesr auto-sealing is not configured "
+                   "(set SCOPR_WITNESR_DB and a signing key).")
+    result = WITNESR_SEALER.flush_pending(include_failed=True)
+    return {**result, "status": WITNESR_SEALER.status()}
 
 
 class ClaimCreate(BaseModel):
@@ -2394,8 +2498,22 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
                 outcome="denied",
                 details={"resource": claim.resource, "intent": claim.intent,
                          "verdict": "duplicate_session"})
+            seal_status = _auto_seal(
+                "claim_conflict",
+                {"source": "scopr", "verdict": "duplicate_session",
+                 "resource": claim.resource, "mode": claim.mode,
+                 "agent_id": claim.agent_id,
+                 "owner_id": agent["owner_id"], "intent": claim.intent,
+                 "conflicts": [{"agent_id": c["agent_id"],
+                                "resource": c["resource"],
+                                "mode": c["mode"],
+                                "expires_at": c["expires_at"]}
+                               for c in duplicates[:100]],
+                 "conflicts_total": len(duplicates)},
+                idempotency_key=f"scopr:claim_conflict:{uuid.uuid4().hex}")
             raise HTTPException(status_code=409, detail={
                 "verdict": "duplicate_session",
+                "witnesr_seal": seal_status,
                 "resource": claim.resource,
                 "message": "You already have this exact job running. "
                            "Reuse that session instead of starting a duplicate.",
@@ -2417,8 +2535,26 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
                          "mode": claim.mode,
                          "conflicting_agents": [c["agent_id"] for c in conflicts],
                          "verdict": "stop_and_ask"})
+            # Seal the stop itself: the turf war that did not happen
+            # is evidence too. (Holder intent stays out, as in the
+            # redacted response; holder identity/mode is the record.)
+            seal_status = _auto_seal(
+                "claim_conflict",
+                {"source": "scopr", "verdict": "stop_and_ask",
+                 "resource": claim.resource, "mode": claim.mode,
+                 "agent_id": claim.agent_id,
+                 "owner_id": agent["owner_id"], "intent": claim.intent,
+                 "conflicts": [{"agent_id": c["agent_id"],
+                                "owner_id": c["holder_owner"],
+                                "resource": c["resource"],
+                                "mode": c["mode"],
+                                "expires_at": c["expires_at"]}
+                               for c in conflicts[:100]],
+                 "conflicts_total": len(conflicts)},
+                idempotency_key=f"scopr:claim_conflict:{uuid.uuid4().hex}")
             raise HTTPException(status_code=409, detail={
                 "verdict": "stop_and_ask",
+                "witnesr_seal": seal_status,
                 "resource": claim.resource,
                 "message": "Another agent holds a conflicting claim. Stop and ask a human which job wins.",
                 # Redacted: another owner's intent/claim_id is their

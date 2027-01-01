@@ -20,8 +20,9 @@ then walks the full loop and prints each step:
 4. Admin issues A a task contract whose done-check probes a real file
 5. A does the work, claims done → referee verifies → **VERIFIED**,
    signed receipt issued
-6. Conflict + verdict + receipt sealed in a Witnesr hash-chained,
-   Ed25519-signed ledger
+6. Conflict stop + verdict + receipt **auto-sealed** in a Witnesr
+   hash-chained, Ed25519-signed ledger — the server seals them itself
+   (`SCOPR_WITNESR_DB` + `SCOPR_WITNESR_PRIVATE_KEY`), no manual append
 7. Evidence pack exported and verified with the **public key only**
 
 Same thing as a script (from a clone, or downloaded standalone):
@@ -43,5 +44,28 @@ refuses to start without them. `--db` / `SCOPR_DB_PATH` sets the SQLite
 path (created automatically). Interactive API docs at `/docs`.
 Docker also works: `docker compose up --build` with the same two
 environment variables set.
+
+## Turn on Witnesr auto-sealing for real
+
+Install Witnesr alongside Scopr, generate a keypair once, and point
+the server at a ledger. Every verdict, issued receipt, and claim
+conflict stop then seals itself — no manual append step:
+
+```bash
+pip install git+https://github.com/markovskisystems/witnesr.git
+witnesr keygen   # prints WITNESR_PRIVATE_KEY + the public key to pin
+export SCOPR_WITNESR_DB=./witnesr.db
+export SCOPR_WITNESR_PRIVATE_KEY='<from witnesr keygen>'
+scopr --host 127.0.0.1 --port 8000 --db ./scopr.db
+curl -H "X-Admin-Key: $SCOPR_ADMIN_KEY" \
+  http://127.0.0.1:8000/admin/witnesr-seal/status
+```
+
+Off unless `SCOPR_WITNESR_DB` is set; configured-but-broken (package
+missing, bad key, unopenable ledger) refuses startup. If the ledger
+fails at runtime, verdicts still issue — seals queue in Scopr's
+database, retry with backoff, and report `pending`/`failed` honestly
+(`witnesr_seal` field, `X-Witnesr-Seal` receipt header, `/health`,
+status endpoint above; `POST /admin/witnesr-seal/flush` retries now).
 
 Commercial use requires a licence — see LICENSE.
