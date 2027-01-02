@@ -197,7 +197,10 @@ def test_receipt_verify_malformed_not_500():
            b',"signature":"x","signature_scheme":"bad"}'
     r = client.post("/receipts/verify", content=deep,
                     headers={**ADMIN, "Content-Type": "application/json"})
-    assert r.status_code == 200 and r.json()["valid"] is False
+    # Round 9: middleware bounds JSON depth at 100 pre-parse, so a
+    # depth-200 body is now 422 at the edge instead of reaching the
+    # handler's own depth check (200/valid:false). Still never 500.
+    assert r.status_code == 422
 
 
 # --- rate limiter / audit flood / revocation ---

@@ -101,11 +101,10 @@ scopr --host 127.0.0.1 --port 8000 --db ./scopr.db
 # equivalent: uvicorn scopr.server.main:app --port 8000
 ```
 
-Interactive API docs will be available at:
-
-```text
-http://127.0.0.1:8000/docs
-```
+No interactive API docs are served (`/docs`, `/redoc` and
+`/openapi.json` are disabled — a security referee does not publish
+its schema unauthenticated). This README is the API reference;
+`GET /health` is the liveness probe.
 
 ### 4. Provision an Agent
 
@@ -310,9 +309,10 @@ The referee does not take the agent's word: admin-registered probes
 
 An approved job becomes a contract: intent + scopes + limits + action
 budget + expiry, hashed into every token minted under it. Scope outside
-the contract is denied; each verified use spends budget; revoking the
-contract kills the job, not the agent. Authority is job-bound, not
-agent-bound forever.
+the contract is denied; each verified use spends budget (an action
+denied for insufficient scope never ran, so it spends nothing);
+revoking the contract kills the job, not the agent. Authority is
+job-bound, not agent-bound forever.
 
 ## Agent Referee: Resource Claims (v0.3.3)
 

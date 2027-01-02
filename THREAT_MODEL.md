@@ -58,3 +58,19 @@ variables, run Scopr on a trusted host, and monitor Tripwr alerts.
   blocks the event loop for its duration (run it in an executor).
 - A corrupt database at startup refuses to start (fail closed);
   recovery is restore-from-backup, there is no auto-repair.
+
+## Known residuals (adversarial round 9, 2027-01-02)
+- Revoke is idempotent for an already-revoked agent (no second
+  token_version bump), but without an Idempotency-Key a delayed
+  duplicate revoke arriving after reactivation is indistinguishable
+  from fresh admin intent and still revokes.
+- ~ home-relative and Windows 8.3 short-name (NAME~1) claims are
+  rejected (400 claim_unresolvable) rather than resolved: neither
+  can be matched generically against another agent's expanded claim.
+  Claim the expanded path.
+- Reserved agent_ids (admin/unknown/scopr/system/tripwr/witnesr)
+  cannot be registered, so system audit actors never collide with a
+  real agent's receipt. A pre-round-9 database that already contains
+  such an agent keeps the old attribution confusion until renamed.
+- Repo alias canonicalisation over-conflicts across hosts by design:
+  github.com/o/r/path and gitlab.com/o/r/path are the same claim.

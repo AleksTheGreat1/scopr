@@ -38,7 +38,12 @@ from dotenv import load_dotenv
 load_dotenv()
 
 VERSION = "0.3.14"
-app = FastAPI(title="Scopr API", description="OAuth for AI Agents", version=VERSION)
+# Round 9: /docs, /redoc and /openapi.json disclosed the full API
+# schema unauthenticated. A security referee ships no public docs
+# surface; the README is the API reference.
+app = FastAPI(title="Scopr API", description="OAuth for AI Agents",
+              version=VERSION, docs_url=None, redoc_url=None,
+              openapi_url=None)
 security = HTTPBearer()
 
 
@@ -77,6 +82,22 @@ class _BodyLimitMiddleware:
             await self._reject(send, 0, status=422,
                                detail="Duplicate query parameters are not allowed.")
             return
+        # Round 9: duplicate credential headers are the same parser
+        # differential (this app reads the first, many proxies/WAFs
+        # the last): "Authorization: Bearer <garbage>" followed by a
+        # valid one authenticated. Legit clients never send two.
+        _cred_counts = {}
+        for _name, _value in scope.get("headers", []):
+            _lname = _name.lower()
+            if _lname in (b"authorization", b"x-admin-key",
+                          b"x-agent-secret", b"x-scopr-pop",
+                          b"x-scopr-pop-timestamp", b"x-scopr-pop-nonce"):
+                _cred_counts[_lname] = _cred_counts.get(_lname, 0) + 1
+                if _cred_counts[_lname] > 1:
+                    await self._reject(
+                        send, 0, status=400,
+                        detail="Duplicate credential headers are not allowed.")
+                    return
         if scope.get("method") in ("GET", "HEAD"):
             await self.app(scope, receive, send)
             return
@@ -109,6 +130,63 @@ class _BodyLimitMiddleware:
         # response. Reject at the edge, before parsing downstream.
         body = b"".join(m.get("body", b"") for m in messages
                         if m.get("type") == "http.request")
+        if body:
+            # Round 9: UTF-16/32 JSON bodies (BOM or charset-labelled)
+            # bypassed the duplicate-key pre-check below -- it only
+            # inspected UTF-8 {/[ bodies, while json.loads downstream
+            # auto-detects UTF-16/32 BOMs and resolves duplicate keys
+            # last-wins. Every Scopr body is JSON, so require UTF-8:
+            # a raw NUL never occurs in UTF-8 JSON text (it is the
+            # tell-tale of UTF-16/32), a non-UTF-8 charset label is
+            # rejected outright, and the bytes must decode as UTF-8.
+            _charset = None
+            for _name, _value in scope.get("headers", []):
+                if _name.lower() == b"content-type":
+                    for _part in _value.decode("latin-1").split(";")[1:]:
+                        _part = _part.strip()
+                        if _part.lower().startswith("charset="):
+                            _charset = _part[8:].strip().strip('"').lower()
+            if _charset not in (None, "utf-8", "utf8") \
+                    or b"\x00" in body \
+                    or body.lstrip().startswith(b"\xef\xbb\xbf"):
+                await self._reject(
+                    send, limit, status=422,
+                    detail="Request body must be UTF-8 JSON.")
+                return
+            try:
+                body.decode("utf-8")
+            except UnicodeDecodeError:
+                await self._reject(
+                    send, limit, status=422,
+                    detail="Request body must be UTF-8 JSON.")
+                return
+            # Round 9: depth-2000 nested JSON 500'd -- the pre-parse
+            # swallowed json.loads' RecursionError, then FastAPI
+            # re-parsed and crashed. Bound bracket depth (string-aware)
+            # before any parser sees the body. Legit payloads (incl.
+            # signed receipts) nest a handful of levels.
+            _depth = _max_depth = 0
+            _in_str = _escaped = False
+            for _byte in body:
+                if _in_str:
+                    if _escaped:
+                        _escaped = False
+                    elif _byte == 0x5C:  # backslash
+                        _escaped = True
+                    elif _byte == 0x22:  # quote
+                        _in_str = False
+                elif _byte == 0x22:
+                    _in_str = True
+                elif _byte in (0x7B, 0x5B):  # { [
+                    _depth += 1
+                    _max_depth = max(_max_depth, _depth)
+                elif _byte in (0x7D, 0x5D):  # } ]
+                    _depth = max(0, _depth - 1)
+            if _max_depth > 100:
+                await self._reject(
+                    send, limit, status=422,
+                    detail="JSON body is nested too deeply.")
+                return
         # Load/recovery marathon: parsing + walking a multi-MB
         # /receipts/verify body here ran BEFORE admin auth, so an
         # unauthenticated 4MB flat JSON list cost ~0.5s CPU per
@@ -926,6 +1004,16 @@ def _contract_numbers_ok(contract) -> bool:
         <= 31 * 86400
 
 
+# Round 9: system audit actors. "unknown" records unauthenticated
+# denials, "admin" contract revocations, "scopr" Witnesr auto-seal
+# events. Registering a real agent under one of those names signed
+# unauthenticated events into that agent's contract receipt (audit
+# attribution confusion / Tripwr framing surface), so the names --
+# plus the sibling products -- can never be agent_ids.
+_RESERVED_AGENT_IDS = frozenset(
+    {"admin", "unknown", "scopr", "system", "tripwr", "witnesr"})
+
+
 class AgentCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     agent_id: str = Field(..., min_length=1, max_length=128,
@@ -941,6 +1029,14 @@ class AgentCreate(BaseModel):
         value = value.strip()
         if not value:
             raise ValueError("must not be blank")
+        return value
+
+    @field_validator("agent_id")
+    @classmethod
+    def not_reserved(cls, value: str) -> str:
+        if value.strip().casefold() in _RESERVED_AGENT_IDS:
+            raise ValueError(
+                "agent_id is reserved for system audit actors")
         return value
 
     @field_validator("scopes")
@@ -2358,23 +2454,56 @@ def _normalize_resource(resource: str) -> str:
     dots/spaces and ;-params all map to one canonical resource.
     Casefolding may over-conflict on case-sensitive filesystems; for a
     referee, a false stop beats a silent bypass."""
+    # Round 9: percent-encoded Cf/fullwidth spellings (%E2%80%8B ZWSP,
+    # %EF%BC%9A fullwidth colon, %EF%BD%93 fullwidth s) bypassed
+    # claims because NFKC/Cf-strip ran BEFORE unquote, so the decoded
+    # characters were never normalised. Iterate decode+normalise to a
+    # fixed point (bounded; nested encoding peels one layer a pass).
+    for _ in range(10):
+        before = resource
+        resource = unicodedata.normalize("NFKC", resource)
+        resource = "".join(
+            ch for ch in resource
+            if unicodedata.category(ch) not in ("Cf", "Cc", "Cs"))
+        resource = urllib.parse.unquote(resource)
+        if resource == before:
+            break
     resource = unicodedata.normalize("NFKC", resource)
     resource = "".join(ch for ch in resource
                        if unicodedata.category(ch) not in ("Cf", "Cc", "Cs"))
-    for _ in range(10):  # peel nested URL-encoding (quadruple+ too)
-        decoded = urllib.parse.unquote(resource)
-        if decoded == resource:
-            break
-        resource = decoded
     resource = re.split(r"[?#]", resource, maxsplit=1)[0]
     # Round 6: homoglyphs (Cyrillic/Greek lookalikes, division slash)
     # must not mint a parallel claim on the same file.
     resource = resource.translate(_CONFUSABLES)
     resource = resource.replace("\\", "/")
+    # Round 9 alias spellings of one resource must not mint parallel
+    # claims: web URLs for a repo file, Windows drive/UNC paths and
+    # home-relative paths canonicalise onto the repo:/file: forms
+    # other agents claim. (~/ and 8.3 short names canonicalise here
+    # but are REJECTED at claim time -- see create_claim: ~ expands
+    # per-user and SECRET~1.PY cannot be resolved generically, so
+    # neither can be matched safely against an expanded claim.)
+    _url = re.match(
+        r"^(?:https?:/+|git@)?(?:www\.)?(?:github\.com|gitlab\.com)[/:](.+)$",
+        resource, re.IGNORECASE)
+    if _url:
+        resource = f"repo:{_url.group(1)}"
+    elif resource.startswith("//"):
+        # UNC \\srv\share\path (backslashes already flipped) and
+        # POSIX //path: file:srv/share/path, matching file:/srv/...
+        resource = f"file:{resource.lstrip('/')}"
+    else:
+        _drive = re.match(r"^([A-Za-z]):/?(.*)$", resource)
+        if _drive:
+            # C:\Users\... -> file:c/users/... (the file:c/... form)
+            resource = f"file:{_drive.group(1)}/{_drive.group(2)}"
+        elif resource == "~" or resource.startswith(("~/", "~")) \
+                and re.match(r"^~[^/]*(/|$)", resource):
+            resource = f"file:{resource}"
     # Marathon 2027: "repo/o/r/file" minted a parallel claim beside
     # "repo:o/r/file" (and dodged the repo-root rule). Canonicalise the
     # known namespace slash forms to the colon form.
-    _ns = re.match(r"^(repo|file|github|gitlab|db|database)/(.+)$",
+    _ns = re.match(r"^(repo|file|github|gitlab|gh|db|database)/(.+)$",
                    resource, re.IGNORECASE)
     if _ns and ":" not in resource.split("/", 1)[0]:
         resource = f"{_ns.group(1)}:{_ns.group(2)}"
@@ -2385,7 +2514,7 @@ def _normalize_resource(resource: str) -> str:
     # Namespace synonyms minted parallel claims on one resource:
     # github:o/r/f.py beside repo:o/r/f.py, database: beside db:.
     # Over-conflicting across hosts beats a silent referee bypass.
-    prefix = {"github": "repo", "gitlab": "repo",
+    prefix = {"github": "repo", "gitlab": "repo", "gh": "repo",
               "database": "db", "filesystem": "file"}.get(prefix, prefix)
     rest = rest.lstrip(":")
     parts = []
@@ -2403,6 +2532,10 @@ def _normalize_resource(resource: str) -> str:
         parts.append("".join(
             ch for ch in seg.casefold()
             if unicodedata.category(ch) != "Mn"))
+    if prefix == "repo" and len(parts) >= 2 \
+            and parts[1].endswith(".git"):
+        # Clone-URL spelling repo:o/r.git/... is repo:o/r/...
+        parts[1] = parts[1][:-4]
     normalized = "/".join(parts)
     return f"{prefix}:{normalized}" if prefix else normalized
 
@@ -2484,6 +2617,25 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
             "message": "Claim a specific resource (e.g. repo:owner/name/path)."})
     if not _sep and not _prefix:
         raise HTTPException(status_code=400, detail="Resource must not be empty.")
+    # Round 9: ~-home and Windows 8.3 short names (SECRET~1.PY)
+    # cannot be resolved generically -- ~ expands per-user and the
+    # long name behind ~1 is unknowable here -- so they can never be
+    # matched against another agent's expanded claim. Reject with
+    # the remedy instead of minting an unmatchable parallel claim.
+    # (Rejection lives in claim validation, not _normalize_resource,
+    # so real-data replay over historical spellings cannot crash.)
+    if any(seg.startswith("~") or re.search(r"~\d", seg)
+           for seg in claim.resource.split(":", 1)[-1].split("/")):
+        log_audit_event(claim.agent_id, "claim_too_broad",
+                        f"Unresolvable ~/8.3 claim rejected: {claim.resource}",
+                        outcome="denied",
+                        details={"resource": claim.resource,
+                                 "verdict": "claim_unresolvable"})
+        raise HTTPException(status_code=400, detail={
+            "verdict": "claim_unresolvable",
+            "message": "Claim the expanded path: ~ home-relative and "
+                       "8.3 short names (NAME~1) cannot be matched "
+                       "against other agents' claims."})
     if claim.ttl_seconds < 10 or claim.ttl_seconds > 86400:
         raise HTTPException(status_code=400, detail="ttl_seconds must be between 10 and 86400.")
     if _is_root_claim(claim.resource) and claim.mode != "exclusive":
@@ -2514,6 +2666,31 @@ def create_claim(request: Request, claim: ClaimCreate, agent_secret: str = Secur
         if agent["status"] != "active":
             raise HTTPException(status_code=403, detail="Agent invalid or revoked.")
         _expire_stale_claims(cursor, now)
+        # Round 9 idempotency: a same-agent retry (same normalised
+        # resource + mode) returns the claim it already holds instead
+        # of minting a second claim_id. 201 + same id is what the SDK
+        # expects. Expiry is NOT extended -- heartbeat renews. The
+        # cross-agent duplicate-session check below is untouched
+        # (it only ever looked at other agents' claims).
+        _existing = cursor.execute(
+            "SELECT claim_id, expires_at FROM resource_claims"
+            " WHERE agent_id = ? AND resource = ? AND mode = ?"
+            " AND status = 'active' AND expires_at > ?"
+            " ORDER BY created_at LIMIT 1",
+            (claim.agent_id, claim.resource, claim.mode, now)).fetchone()
+        if _existing:
+            conn.commit()
+            log_audit_event(
+                claim.agent_id, "claim_idempotent_replay",
+                f"Claim retry returned existing claim on {claim.resource}.",
+                details={"resource": claim.resource, "mode": claim.mode,
+                         "claim_id": _existing["claim_id"]})
+            return {"status": "granted",
+                    "claim_id": _existing["claim_id"],
+                    "agent_id": claim.agent_id,
+                    "resource": claim.resource, "mode": claim.mode,
+                    "expires_at": _existing["expires_at"],
+                    "idempotent_replay": True}
         # Bound table growth from claim churn: terminal claims older
         # than 90 days (past any 30-day contract receipt window) are
         # purged a bounded batch at a time.
@@ -2777,10 +2954,18 @@ def revoke_agent(agent_id: str, admin_key: str = Depends(verify_admin)):
         if not cursor.fetchone():
             raise HTTPException(status_code=404, detail="Agent not found.")
 
+        # Round 9 idempotency: token_version bumps only on the
+        # active->revoked transition, so a duplicated revoke of an
+        # already-revoked agent is a no-op. Residual (documented):
+        # without an Idempotency-Key a delayed duplicate arriving
+        # AFTER reactivation is indistinguishable from fresh intent
+        # and still revokes.
         cursor.execute(
-            "UPDATE agents SET status = 'revoked', token_version = token_version + 1 WHERE agent_id = ?",
+            "UPDATE agents SET status = 'revoked', token_version = token_version + 1"
+            " WHERE agent_id = ? AND status = 'active'",
             (agent_id,),
         )
+        transitioned = cursor.rowcount > 0
         # Marathon 2027: a revoked (rogue/crashed) agent's claims kept
         # blocking everyone else until TTL -- up to 24h for an
         # exclusive root claim. The kill-switch frees its resources.
@@ -2790,12 +2975,30 @@ def revoke_agent(agent_id: str, admin_key: str = Depends(verify_admin)):
         released_claims = cursor.rowcount
         conn.commit()
 
-    log_audit_event(agent_id, "agent_revoked", "Agent revoked. Token version incremented.",
-                    details={"released_claims": released_claims})
-    return {"status": "success", "agent_id": agent_id, "message": "Agent permissions revoked immediately."}
+    if transitioned:
+        log_audit_event(agent_id, "agent_revoked", "Agent revoked. Token version incremented.",
+                        details={"released_claims": released_claims})
+    return {"status": "success", "agent_id": agent_id,
+            "already_revoked": not transitioned,
+            "message": "Agent permissions revoked immediately."}
 
 
 def verify_active_token(request: Request, credentials: HTTPAuthorizationCredentials = Depends(security)):
+    return _verify_active_token(request, credentials)
+
+
+def _require_scope(required_scope: str):
+    """Dependency factory: the endpoint declares its scope so budget
+    is spent only after the scope check passes (round 9)."""
+    def _dependency(request: Request,
+                    credentials: HTTPAuthorizationCredentials = Depends(security)):
+        return _verify_active_token(request, credentials,
+                                    required_scope=required_scope)
+    return _dependency
+
+
+def _verify_active_token(request: Request, credentials,
+                         required_scope: str | None = None):
     check_auth_failures(request)
     check_rate_limit(request, "verify")
     token = credentials.credentials
@@ -2803,6 +3006,33 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
         record_auth_failure(request)
         raise HTTPException(status_code=401, detail="Invalid token: too large.")
     try:
+        # Round 9: type-check the RAW claims first. PyJWT coerces
+        # exp/iat strings to numbers and accepts an aud LIST
+        # containing the audience, so signed-but-malformed claim
+        # shapes minting never produces were accepted (and a string
+        # cnf 500'd the PoP path). Only exact mint shapes pass.
+        _raw = jwt.decode(token, options={"verify_signature": False})
+        if (not isinstance(_raw.get("iss"), str)
+                or _raw.get("aud") != "scopr-resource"
+                or not _is_number(_raw.get("exp"))
+                or not _is_number(_raw.get("iat"))
+                or not isinstance(_raw.get("owner"), str)
+                or not 1 <= len(_raw["owner"]) <= 128
+                or ("contract_id" in _raw
+                    and (not isinstance(_raw["contract_id"], str)
+                         or not _raw["contract_id"]))
+                or ("contract_hash" in _raw
+                    and not isinstance(_raw["contract_hash"], str))
+                or ("cnf" in _raw
+                    and (not isinstance(_raw["cnf"], dict)
+                         or ("jkt" in _raw["cnf"]
+                             and not isinstance(_raw["cnf"]["jkt"], str))
+                         or ("pop_required" in _raw["cnf"]
+                             and not isinstance(
+                                 _raw["cnf"]["pop_required"], bool))))):
+            record_auth_failure(request)
+            raise HTTPException(status_code=401,
+                                detail="Invalid token: malformed claims.")
         payload = jwt.decode(
             token,
             JWT_SECRET,
@@ -2848,6 +3078,24 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
                 )
                 record_auth_failure(request, agent_id)
                 raise HTTPException(status_code=401, detail="Scopr Guard: Token version obsolete.")
+
+        # Round 9: endpoint scope check BEFORE PoP nonce burn and
+        # contract budget spend. A scope-denied action never ran, so
+        # it must not spend the job's budget (a leaked low-scope
+        # contract token could burn max_actions on 403s). /oauth/verify
+        # declares no required scope: each verified use spending
+        # budget there is the documented, tested semantics.
+        if required_scope is not None \
+                and payload.get("scope") != required_scope:
+            log_audit_event(
+                agent_id, "resource_denied",
+                "Insufficient scope for this action.",
+                outcome="denied", scope=payload.get("scope"),
+                details={"reason": "insufficient_scope",
+                         "required_scope": required_scope})
+            raise HTTPException(
+                status_code=403,
+                detail="Insufficient scope for this action.")
 
         # Proof-of-possession: if the agent has a registered key, the token
         # alone is not enough. Require a fresh Ed25519 signature over
@@ -2998,6 +3246,15 @@ def verify_active_token(request: Request, credentials: HTTPAuthorizationCredenti
             outcome="denied", details={"reason": "invalid_token", "authenticated": False},
         )
         raise HTTPException(status_code=401, detail=f"Invalid token: {str(e)}")
+    except (TypeError, ValueError):
+        # Malformed claim shapes must be a 401, never a 500.
+        record_auth_failure(request)
+        log_audit_event(
+            "unknown", "token_rejected", "Invalid token presented.",
+            outcome="denied", details={"reason": "invalid_token", "authenticated": False},
+        )
+        raise HTTPException(status_code=401,
+                            detail="Invalid token: malformed claims.")
 
 
 @app.post("/oauth/verify")
@@ -3007,12 +3264,15 @@ def verify_agent_token(payload: dict = Depends(verify_active_token)):
         "agent_id": payload["sub"],
         "granted_scope": payload["scope"],
         "token_version": payload["token_version"],
-        "pop_verified": bool((payload.get("cnf") or {}).get("pop_required")),
+        "pop_verified": bool(
+            (payload.get("cnf") if isinstance(payload.get("cnf"), dict)
+             else {}).get("pop_required")),
     }
 
 
 @app.post("/resource/github/commit")
-def simulate_github_commit(payload: dict = Depends(verify_active_token)):
+def simulate_github_commit(
+        payload: dict = Depends(_require_scope("github:repo:write"))):
     if payload["scope"] != "github:repo:write":
         log_audit_event(
             payload["sub"], "resource_denied", "Insufficient scope for github commit.",

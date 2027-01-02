@@ -1,5 +1,39 @@
 # Changelog
 
+## Suite v4.8 — 2027-01-02
+
+Adversarial round 9: 44 new attacks, 23 vulnerabilities fixed
+(Tripwr burst-and-silence, encoded claim bypass, contract budget).
+Replay extended to 17,241 sessions. 483->564 tests.
+
+## Unreleased — adversarial round 9, 2027-01-02
+
+Local, awaiting approval, not published. Probe: 20 attacks, 10 VULN
+-> 19 PASS + 1 documented residual. Percent-encoded Cf/fullwidth
+resource spellings now normalise to a fixed point (decode + NFKC +
+Cf-strip iterated); alias spellings canonicalise onto repo:/file:
+(https://github.com|gitlab.com/o/r/path, gh:o/r/path, drive-letter
+and UNC paths), while ~ home-relative and 8.3 short-name claims are
+rejected 400 claim_unresolvable (unresolvable generically; claim the
+expanded path). Reserved agent_ids (admin/unknown/scopr/system/
+tripwr/witnesr, any case) are rejected so unauthenticated audit
+events can never land in a real agent's receipt. JWT claim types are
+exact (exp/iat numeric, aud exactly the string, owner str, empty
+contract_id malformed, non-dict cnf 401 not 500). Duplicate
+credential headers rejected 400; /docs, /redoc and /openapi.json no
+longer served; non-UTF-8 bodies (UTF-16/32, BOM, charset-labelled)
+rejected 422 so duplicate-key checks cannot be bypassed; JSON depth
+bounded at 100 (422, was 500 at depth 2000). Contract budget is spent
+only after the endpoint scope check passes (scope-denied actions are
+free; /oauth/verify spending budget is unchanged documented
+semantics). Revoke is idempotent (token_version bumps only on
+active->revoked; residual: a delayed duplicate after reactivation is
+indistinguishable from fresh intent without an Idempotency-Key) and
+same-agent claim retries return the existing claim_id. 205 -> 257
+tests. One existing test updated: depth-200 receipt body now 422 at
+the middleware depth bound instead of 200/valid:false from the
+handler (still never 500).
+
 ## Suite v4.7 — 2027-01-02
 
 Witnesr key rotation + external tip anchoring (rollback detection),
